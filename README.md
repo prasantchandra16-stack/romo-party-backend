@@ -1,16 +1,16 @@
 # romo-party-backend
 
-Romo Party ka Node.js backend — **Express + Mongoose + MongoDB (`romo_party`)**. Render.com par deploy ke liye ready.
+Romo Party ka Node.js backend — **Express + Mongoose + MongoDB (`romo_party`)**. Render.com par live.
 
-> `romeo-assets` repo sirf images / SVGA / Lottie CDN assets ke liye hai.
+> `romeo-assets` repo sirf images / SVGA / Lottie CDN assets ke liye hai (`jsDelivr`).
 > Backend code sirf isi repo me hai.
 
 ## Files
 
 ```
-server.js         Express + Mongoose server (MongoDB connect, /health, user sync API)
+server.js         Express + Mongoose server (auth sync, wallet, ledger, gifts, VIP, rate-limit, CORS)
 package.json      dependencies / start script  (npm start -> node server.js)
-render.yaml       Render Blueprint (optional one-click setup)
+render.yaml       Render Blueprint
 .env.example      env vars ka sample
 ```
 
@@ -20,45 +20,43 @@ render.yaml       Render Blueprint (optional one-click setup)
 |---|---|
 | `MONGO_URI` | `mongodb+srv://USER:PASSWORD@romoparty.gaczkoi.mongodb.net/romo_party?retryWrites=true&w=majority` |
 | `MONGO_DB` | `romo_party` (optional — default `romo_party`) |
-| `PORT` | Render khud set karta hai — kuch karne ki zaroorat nahi |
+| `ADMIN_API_KEY` | Admin-only routes ke liye secret (header `x-admin-key`) |
+| `CORS_ORIGINS` | optional comma-separated extra allowed origins |
 
-**MongoDB Atlas me zaroori:**
-1. Database user (Atlas → Database Access) — username/password.
-2. Network Access → IP `0.0.0.0/0` allow (Render ke IP fixed nahi hote).
-3. Connection string `MONGO_URI` me daalo.
-
-## Local run
-
-```bash
-npm install
-# .env me MONGO_URI=... daalo
-npm start
-```
-
-## Render par deploy
-
-1. Render → **New → Web Service** → GitHub repo `romo-party-backend` connect karo.
-2. **Runtime**: Node · **Build Command**: `npm install` · **Start Command**: `npm start`
-3. **Environment** me `MONGO_URI` add karo (aur `MONGO_DB=romo_party`).
-4. Deploy / Manual Deploy → Logs me `MongoDB Connected` + `Server running on port ...` aana chahiye.
+Default allowed CORS origins: `https://apnaclub-97b6f.web.app`, `https://www.apnaclub-97b6f.web.app`, `https://adminpannelromeo.blogspot.com`
+(Mobile app / curl have no Origin header → allowed.)
 
 ## Endpoints
 
 | Method | Path | Kaam |
 |---|---|---|
-| GET | `/` | `{ ok: true, service: 'romo-party-backend', db, database }` |
-| GET | `/health` | server + MongoDB ping status (`db: "connected"`) |
-| GET | `/api/collections` | `romo_party` database ke collection names |
-| POST | `/api/users/sync` | body `{ uid, name?, avatar?, email? }` → `user` collection me profile + wallet doc create/update (upsert) |
-| GET | `/api/users/:uid` | user ka profile + wallet doc |
+| GET | `/health` | DB ping status (`db: "connected"`) |
+| GET | `/api/collections` | collection names |
+| POST | `/api/auth/sync` | `{uid, name?, avatar?, vipExpiry?}` → `user` upsert (Firebase login ke baad). `/api/users/sync` same (purana Flutter build compat). |
+| GET | `/api/users/:uid` | user doc |
+| GET | `/api/wallet/:uid` | `coins, diamonds, vCoins, wealthExp, charmExp, activeExp, activeExpDate, vipExpiry` |
+| POST | `/api/wallet/recharge` | **admin** (`x-admin-key`) — `{uid, coins?, diamonds?, vCoins?, idempotencyKey?}` · atomic + ledger |
+| POST | `/api/gifts/send` | `{fromUid, toUid, giftName?, price, currency?, idempotencyKey?}` · atomic debit + ledger |
+| POST | `/api/vip/purchase` | `{uid, planId?, price, currency?, days, idempotencyKey?}` · atomic debit + vipExpiry extend + ledger |
+| POST | `/api/wallet/active-exp` | `{uid, amount}` · **daily cap 200** (UTC date), atomic + ledger |
+| GET | `/api/transactions/:uid?limit=20` | latest transactions (ledger) |
 
-### User sync example
+### Security
 
-```bash
-curl -X POST https://romo-party-backend.onrender.com/api/users/sync \
-  -H "Content-Type: application/json" \
-  -d '{"uid":"firebase_uid_here","name":"Romeo"}'
-```
+- **CORS**: sirf allowed origins seekte hain (mobile app/no-origin allowed)
+- **Rate limit**: `/api/*` 120 req/min per IP · write routes 30/min
+- **Idempotency**: `idempotencyKey` (unique sparse index) → retry par double debit nahi
+- **Atomic**: gift/VIP/recharge/active-exp MongoDB sessions (transactions) me chalte hain
+- **Admin**: recharge route `x-admin-key` header maangta hai (ADMIN_API_KEY env)
 
-Pehli baar call karne par `user` collection me naya document banega (`coins: 0`, `diamonds: 0`, `createdAt`, `lastLoginAt`).
-Flutter app me Firebase login ke baad `uid` / `name` bhej kar isi endpoint ko call karna hai.
+### Active EXP cap
+
+`/api/wallet/active-exp` per user per UTC day max **200** deta hai. Din badalne par counter 0 se start hota hai.
+Response me `added`, `activeExp`, `remaining` aata hai; cap cross ho to HTTP 400.
+
+## Deploy
+
+Render → Web Service → repo `romo-party-backend` → Runtime Node
+Build: `npm install` · Start: `npm start` · Free plan OK.
+
+Logs me `MongoDB Connected: romo_party` + `Server running on port ...` aayega.
