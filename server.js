@@ -550,6 +550,26 @@ app.post('/api/vip/purchase', writeLimiter, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// ADMIN stats (x-admin-key) — users/transactions count + recent logins
+// ---------------------------------------------------------------------------
+app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const [users, transactions, recent] = await Promise.all([
+      User.countDocuments(),
+      Transaction.countDocuments(),
+      User.find({}, { uid: 1, name: 1, coins: 1, diamonds: 1, createdAt: 1, lastLoginAt: 1 })
+        .sort({ lastLoginAt: -1 })
+        .limit(5)
+        .lean(),
+    ]);
+    res.json({ ok: true, users, transactions, recent });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // LEDGER
 // ---------------------------------------------------------------------------
 app.get('/api/transactions/:uid', async (req, res) => {
