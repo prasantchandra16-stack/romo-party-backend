@@ -2,11 +2,11 @@
   "name": "romo-party-backend",
   "version": "1.0.0",
   "private": true,
-  "description": "Romo Party Node.js backend (Express + MongoDB romo_party) for Render",
-  "main": "index.js",
+  "description": "Romo Party Node.js backend (Express + Mongoose + MongoDB romo_party) for Render",
+  "main": "server.js",
   "scripts": {
-    "start": "node index.js",
-    "dev": "node --watch index.js"
+    "start": "node server.js",
+    "dev": "node --watch server.js"
   },
   "engines": {
     "node": ">=18"
@@ -15,6 +15,6 @@
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "mongodb": "^6.10.0"
+    "mongoose": "^8.9.0"
   }
 }
