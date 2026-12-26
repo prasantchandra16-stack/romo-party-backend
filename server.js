@@ -120,6 +120,8 @@ app.post('/api/users/sync', async (req, res) => {
     if (body.name !== undefined) set.name = String(body.name || '').slice(0, 120);
     if (body.avatar !== undefined) set.avatar = String(body.avatar || '');
     if (body.email !== undefined) set.email = String(body.email || '');
+    if (body.coins !== undefined && Number.isFinite(Number(body.coins))) set.coins = Number(body.coins);
+    if (body.diamonds !== undefined && Number.isFinite(Number(body.diamonds))) set.diamonds = Number(body.diamonds);
 
     const existed = await User.exists({ uid });
     const user = await User.findOneAndUpdate(
