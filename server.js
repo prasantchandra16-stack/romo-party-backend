@@ -252,7 +252,11 @@ function respondError(res, err) {
   const status = err && err.status ? err.status : 500;
   if (status >= 500) console.error('[api] error:', err && err.message);
   if (res.headersSent) return;
-  res.status(status).json({ ok: false, error: status >= 500 ? 'Server error' : err.message });
+  // Admin-only diagnostic detail (?debug=1 with an admin Firebase token) — never exposed to normal clients.
+  const rq = res.req;
+  const dbg = !!(rq && rq.query && rq.query.debug === '1' && rq.user && (isAdminUid(rq.user.uid) || isAdminEmail(rq.user.email)));
+  const detail = String((err && err.message) || err || 'error') + (err && err.code ? ` [code ${err.code}]` : '');
+  res.status(status).json({ ok: false, error: status >= 500 ? (dbg ? detail : 'Server error') : err.message });
 }
 function todayKey() {
   return new Date().toISOString().slice(0, 10);
