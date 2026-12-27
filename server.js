@@ -148,6 +148,8 @@ const userSchema = new mongoose.Schema(
     itemInventory: { type: mongoose.Schema.Types.Mixed },
     streak: { type: Number, default: 0 },
     lastClaimAt: { type: Date, default: null },
+    luckySpinDay: { type: String, default: '' },
+    luckySpinCount: { type: Number, default: 0 },
     createdAt: { type: Date, default: Date.now },
     lastLoginAt: { type: Date, default: Date.now },
   },
@@ -1192,6 +1194,87 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
         transaction: tx,
       };
     });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// LUCKY SPIN — CSPRNG server outcome; 3 spins per IST day
+// ---------------------------------------------------------------------------
+const LUCKY_SPIN_PRIZES = Object.freeze([10, 20, 30, 50, 75, 100]);
+const LUCKY_SPIN_MAX = 3;
+function luckySpinLeft(u) {
+  const today = istDayKey(new Date());
+  const used = u && u.luckySpinDay === today ? Number(u.luckySpinCount) || 0 : 0;
+  return Math.max(0, LUCKY_SPIN_MAX - used);
+}
+app.get('/api/games/lucky-spin/status', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const u = await User.findOne({ uid: req.user.uid }).lean();
+    if (!u) return res.status(404).json({ ok: false, error: 'user not found' });
+    res.json({ ok: true, spinsLeft: luckySpinLeft(u), maxSpins: LUCKY_SPIN_MAX });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/games/lucky-spin', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const uid = req.user.uid;
+    const idem = String(b.idempotencyKey || '').trim();
+    if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
+    const idemKey = `${idem}:lucky_spin`;
+    const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+    if (prev) {
+      const u = await User.findOne({ uid }).lean();
+      return res.json({
+        ok: true,
+        replayed: true,
+        index: prev.meta && prev.meta.index,
+        prize: prev.amount || 0,
+        spinsLeft: luckySpinLeft(u),
+        wallet: rewardWallet(u),
+        transaction: prev,
+      });
+    }
+    const today = istDayKey(new Date());
+    const out = await runTx(async (session) => {
+      const u = await User.findOne({ uid }).session(session);
+      if (!u) throw httpError(404, 'user not found');
+      const sameDay = u.luckySpinDay === today;
+      const used = sameDay ? Number(u.luckySpinCount) || 0 : 0;
+      if (used >= LUCKY_SPIN_MAX) return { limitReached: true, spinsLeft: 0 };
+      const index = crypto.randomInt(0, LUCKY_SPIN_PRIZES.length);
+      const prize = LUCKY_SPIN_PRIZES[index];
+      const nextUsed = used + 1;
+      u.coins = (Number(u.coins) || 0) + prize;
+      u.luckySpinDay = today;
+      u.luckySpinCount = nextUsed;
+      u.set({ updatedAt: new Date() });
+      await u.save({ session });
+      const [tx] = await Transaction.create(
+        [
+          {
+            uid,
+            type: 'lucky_spin_win',
+            currency: 'coins',
+            amount: prize,
+            balanceAfter: u.coins,
+            idempotencyKey: idemKey,
+            meta: { index, prize, day: today, spinNumber: nextUsed },
+          },
+        ],
+        { session, ordered: true }
+      );
+      return { index, prize, spinsLeft: LUCKY_SPIN_MAX - nextUsed, wallet: rewardWallet(u), transaction: tx };
+    });
+    if (out.limitReached) {
+      return res.status(429).json({ ok: false, error: 'daily lucky spin limit reached (3)', spinsLeft: 0 });
+    }
     res.json({ ok: true, ...out });
   } catch (err) {
     respondError(res, err);
