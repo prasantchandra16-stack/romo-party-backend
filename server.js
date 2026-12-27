@@ -1049,6 +1049,41 @@ app.put('/api/admin/active-rules', requireAdmin, async (req, res) => {
 });
 
 // Admin listing helpers (for the web admin panel).
+// Admin import/upsert for legacy Firestore migration (wallet/EXP snapshot, profile fields).
+app.post('/api/admin/users/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const body = req.body || {};
+    const rows = Array.isArray(body.users) ? body.users : body.user ? [body.user] : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'users[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 users per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const uid = String(raw.uid || '').trim();
+      if (!uid) continue;
+      const set = { ...raw };
+      delete set._id; delete set.uid; delete set.__v; delete set.createdAt;
+      set.updatedAt = new Date();
+      for (const dk of ['vipExpiry', 'activeResetAt']) {
+        if (set[dk] !== undefined && set[dk] !== null && set[dk] !== '') {
+          const d = new Date(set[dk]);
+          set[dk] = Number.isNaN(d.getTime()) ? null : d;
+        }
+      }
+      await User.findOneAndUpdate(
+        { uid },
+        { $set: set, $setOnInsert: { uid, createdAt: new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 app.get('/api/admin/users', requireAdmin, async (req, res) => {
   try {
     if (!requireDb(res)) return;
