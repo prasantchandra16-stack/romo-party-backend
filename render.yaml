@@ -6,8 +6,29 @@ services:
     region: singapore
     buildCommand: npm install
     startCommand: npm start
+    healthCheckPath: /health
     envVars:
+      - key: NODE_VERSION
+        value: "22"
       - key: MONGO_URI
         sync: false
       - key: MONGO_DB
         value: romo_party
+      - key: FIREBASE_PROJECT_ID
+        value: apnaclub-97b6f
+      - key: ADMIN_UIDS
+        value: 1fJHw85OpNNNy29WQbGQjeQhjrn1
+      - key: ADMIN_EMAILS
+        value: admin@apnaclub.com
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_PUBLIC_BASE_URL
+        sync: false

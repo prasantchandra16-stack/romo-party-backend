@@ -1,62 +1,139 @@
 # romo-party-backend
 
-Romo Party ka Node.js backend — **Express + Mongoose + MongoDB (`romo_party`)**. Render.com par live.
+Romo Party ka **Render-ready Node.js/Express API** — MongoDB Atlas (`romo_party`) hi users, wallet, ledger, store, levels, agencies ka source of truth hai. Firebase sirf **login / ID token verify** ke liye use hota hai. Media Cloudflare R2 me jaati hai (Mongo me sirf URL/key).
 
-> `romeo-assets` repo sirf images / SVGA / Lottie CDN assets ke liye hai (`jsDelivr`).
-> Backend code sirf isi repo me hai.
+```
+Flutter (Firebase ID token) ──HTTPS──> Render API ──MongoDB Atlas
+                                          │
+                                          ├── Cloudflare R2 (presigned upload URL)
+                                          └── jsDelivr/GitHub (fixed public UI assets)
+```
 
 ## Files
 
 ```
-server.js         Express + Mongoose server (auth sync, wallet, ledger, gifts, VIP, rate-limit, CORS)
-package.json      dependencies / start script  (npm start -> node server.js)
-render.yaml       Render Blueprint
-.env.example      env vars ka sample
+server.js                      Express app + routes
+src/rules.js                   pure server-side active-EXP / level rules
+src/level_thresholds.json      default 101-level EXP thresholds (synced with Flutter helper)
+test/rules.test.cjs            unit tests (node test)
+render.yaml                    Render Blueprint + env names
+.env.example                   all env vars
 ```
 
-## Env vars (Render → Environment)
+## Environment (Render → Environment)
 
-| Key | Value |
-|---|---|
-| `MONGO_URI` | `mongodb+srv://USER:PASSWORD@romoparty.gaczkoi.mongodb.net/romo_party?retryWrites=true&w=majority` |
-| `MONGO_DB` | `romo_party` (optional — default `romo_party`) |
-| `ADMIN_API_KEY` | Admin-only routes ke liye secret (header `x-admin-key`) |
-| `CORS_ORIGINS` | optional comma-separated extra allowed origins |
+| Key | Required | Purpose |
+|---|---|---|
+| `MONGO_URI` | yes | Atlas connection string (`romo_party`) |
+| `MONGO_DB` | no | default `romo_party` |
+| `FIREBASE_PROJECT_ID` | yes | default `apnaclub-97b6f` — used to verify Firebase ID token signatures |
+| `ADMIN_UIDS` | recommended | comma separated Firebase UIDs allowed to call `/api/admin/*` with Bearer token (default includes the existing admin uid) |
+| `ADMIN_EMAILS` | recommended | comma separated admin emails (default `admin@apnaclub.com`) |
+| `ADMIN_API_KEY` | no | optional server-to-server admin header `x-admin-key`. If empty, that route can only use an admin Firebase token |
+| `CORS_ORIGINS` | no | extra browser origins; defaults include `https://apnaclub-97b6f.web.app` and `https://adminpannelromeo.blogspot.com` |
+| `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | only for uploads | Cloudflare R2 credentials (Object Read & Write) |
+| `R2_PUBLIC_BASE_URL` | optional | public bucket URL (`https://pub-xxxx.r2.dev`) used in returned `publicUrl` |
+| `PORT` | Render sets it | local default 3000 |
 
-Default allowed CORS origins: `https://apnaclub-97b6f.web.app`, `https://www.apnaclub-97b6f.web.app`, `https://adminpannelromeo.blogspot.com`
-(Mobile app / curl have no Origin header → allowed.)
+> Firebase Admin **service account JSON is not required** on the server: `firebase-admin` only fetches Google public certs and verifies the ID token against `FIREBASE_PROJECT_ID`.
+
+## Authentication — important
+
+Every `/api/*` route requires:
+
+```
+Authorization: Bearer <Firebase ID token>
+```
+
+The server derives the user from the verified token (`req.user.uid`) — **body me `uid`, `fromUid`, `coins`, `diamonds`, `amount`, `active` jaise values spoof nahi kar sakte**.
+
+Admin routes accept either:
+- `Authorization: Bearer <admin Firebase ID token>` where uid ∈ `ADMIN_UIDS` or email ∈ `ADMIN_EMAILS`
+- `x-admin-key: <ADMIN_API_KEY>` (server-to-server scripts only)
+
+### Legacy Flutter breaking changes
+
+The previous scaffold accepted UID from the body and no auth. That is now closed:
+
+- `POST /api/auth/sync` / `POST /api/users/sync` → **Bearer token required**; body uid ignored. Wallet/VIP fields from body are ignored.
+- `POST /api/wallet/active-exp` now needs `{task: "checkin|listen|listening15m|speak|speaking|chat|follow|game|freeBox"}` — amount is **server-computed** with per-task + 200 daily (IST day) cap.
+- `POST /api/gifts/send` derives sender from token and updates **both** sides atomically: sender coins → wealth EXP, receiver charm EXP / giftReceived / hostScore.
+- `GET /api/users/:uid` now requires auth and strips email + wallet fields for other users.
+
+Step-2 (Flutter patch) will add the Bearer token to sync and move financial writes to these endpoints.
 
 ## Endpoints
 
-| Method | Path | Kaam |
+### Health
+| Method | Path | Auth |
 |---|---|---|
-| GET | `/health` | DB ping status (`db: "connected"`) |
-| GET | `/api/collections` | collection names |
-| POST | `/api/auth/sync` | `{uid, name?, avatar?, vipExpiry?}` → `user` upsert (Firebase login ke baad). `/api/users/sync` same (purana Flutter build compat). |
-| GET | `/api/users/:uid` | user doc |
-| GET | `/api/wallet/:uid` | `coins, diamonds, vCoins, wealthExp, charmExp, activeExp, activeExpDate, vipExpiry` |
-| POST | `/api/wallet/recharge` | **admin** (`x-admin-key`) — `{uid, coins?, diamonds?, vCoins?, idempotencyKey?}` · atomic + ledger |
-| POST | `/api/gifts/send` | `{fromUid, toUid, giftName?, price, currency?, idempotencyKey?}` · atomic debit + ledger |
-| POST | `/api/vip/purchase` | `{uid, planId?, price, currency?, days, idempotencyKey?}` · atomic debit + vipExpiry extend + ledger |
-| POST | `/api/wallet/active-exp` | `{uid, amount}` · **daily cap 200** (UTC date), atomic + ledger |
-| GET | `/api/transactions/:uid?limit=20` | latest transactions (ledger) |
+| GET | `/` , `/health` | public |
+| GET | `/api/collections` | admin |
 
-### Security
+### Auth / profile
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/auth/sync` (alias `/api/users/sync`) | sync profile after Firebase login; body: name, email, avatarUrl/avatar (https only), gender, age, country, username, displayId. Coins/VIP never accepted from client |
+| GET | `/api/me` | full own profile + wallet |
+| GET | `/api/users/:uid` | public profile (email/wallet stripped for others) |
 
-- **CORS**: sirf allowed origins seekte hain (mobile app/no-origin allowed)
-- **Rate limit**: `/api/*` 120 req/min per IP · write routes 30/min
-- **Idempotency**: `idempotencyKey` (unique sparse index) → retry par double debit nahi
-- **Atomic**: gift/VIP/recharge/active-exp MongoDB sessions (transactions) me chalte hain
-- **Admin**: recharge route `x-admin-key` header maangta hai (ADMIN_API_KEY env)
+### Wallet / ledger / economy
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/wallet/:uid` | self or admin |
+| POST | `/api/wallet/recharge` | admin only. `{uid, coins?, diamonds?, vCoins?, idempotencyKey?}` atomic + ledger |
+| POST | `/api/gifts/send` | self only. `{toUid, giftId?, giftName?, price, quantity?, currency?, idempotencyKey?}`. Sender coins debit → **sender wealthExp**; receiver **charmExp, giftReceived, hostScore**. Two ledger entries, one MongoDB transaction. |
+| POST | `/api/vip/purchase` | self only. Existing body `{planId?, price, currency?, days, idempotencyKey?}` (legacy priced payload still supported until store catalog migration) |
+| POST | `/api/wallet/active-exp` | self only. Body `{task}`. Server rule: rates/limits from `app_config/level_rules` (Mongo `app_config` collection, key `level_rules`), fallback defaults checkin 20, listening15m 10/60, speaking 15/60, chat 2/20, follow 10/20, freeBox 20/20, daily 200. IST day reset. Returns `{added, activeExp, level, expToday, remaining}` |
+| GET | `/api/transactions/:uid?limit=20` | self or admin |
 
-### Active EXP cap
+### Levels / store / agencies (admin manages in Mongo)
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/levels` | `{active,wealth,charm}` 101 thresholds each (Mongo `levels` collection overrides default) |
+| PUT | `/api/admin/levels/:type` | admin. `{thresholds:[101 numbers]}` validated non-decreasing start 0 |
+| GET | `/api/admin/active-rules` | admin — merged rules |
+| PUT | `/api/admin/active-rules` | admin — body same as `level_rules` (activeDailyCap, tasks, taskExp, activeMultiplier) |
+| GET | `/api/store/items?type=&all=1` | catalogue; `all=1` only for admin |
+| POST | `/api/admin/store-items` | admin upsert by `itemId` |
+| PATCH/DELETE | `/api/admin/store-items/:itemId` | admin update/soft deactivate |
+| GET | `/api/agencies` | active agencies |
+| POST | `/api/admin/agencies` | admin upsert by `agencyId` |
+| PATCH | `/api/admin/agencies/:agencyId` | admin update |
+| GET | `/api/admin/users?q=&limit=` | admin list/search |
+| GET | `/api/admin/transactions?uid=&limit=` | admin list ledger |
+| GET | `/api/admin/stats` | admin counts + recent logins |
 
-`/api/wallet/active-exp` per user per UTC day max **200** deta hai. Din badalne par counter 0 se start hota hai.
-Response me `added`, `activeExp`, `remaining` aata hai; cap cross ho to HTTP 400.
+### Media — Cloudflare R2 (presigned URLs, files never in Mongo/repo)
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/media/presign-upload` | auth. `{kind: "avatar|album|audio|custom_svga", contentType, size?}` → `{uploadUrl, method:"PUT", key, headers?, publicUrl?, expiresIn:300}`. PUT the bytes directly to `uploadUrl` with `Content-Type` header. Limits: avatar/album 4MB, custom_svga 8MB, audio 20MB. Key format `avatars/<uid>/...` |
+| POST | `/api/media/signed-url` | auth (own key or admin). `{key}` → short-lived `url` for private object |
 
-## Deploy
+After upload send the returned `publicUrl` (or your own CDN URL) as `avatarUrl` in `/api/auth/sync`. Private album/audio keys stay in R2; use signed-url when rendering.
 
-Render → Web Service → repo `romo-party-backend` → Runtime Node
-Build: `npm install` · Start: `npm start` · Free plan OK.
+## MongoDB collections
+`users` (profile + embedded wallet/exp fields), `transactions` (append-only ledger), `store_items`, `agencies`, `levels` (101-threshold docs per active/wealth/charm), `app_config` (e.g. key `level_rules`).
 
-Logs me `MongoDB Connected: romo_party` + `Server running on port ...` aayega.
+## Test & run locally
+
+```bash
+npm install
+npm test          # pure rules unit tests
+npm start         # requires MONGO_URI for DB routes
+```
+
+Quick health check: `curl http://localhost:3000/health` → `ok:true`.
+Without `MONGO_URI` the server still starts and `/health` shows `db:"not_configured"`; `/api/*` returns 503 `DB not connected` after auth passes.
+
+## Deploy on Render
+
+1. Render Web Service from `prasantchandra16-stack/romo-party-backend` → Node → Build `npm install` → Start `npm start` → health check `/health`.
+2. Add env vars from `.env.example`. Mongo Atlas Network Access must allow Render (`0.0.0.0/0` or Render static outbound IPs).
+3. After deploy: `/health` must show `db:"connected"`.
+4. R2 optional: add account id / bucket / S3 API token; add R2_PUBLIC_BASE_URL (public bucket URL) to `R2_PUBLIC_BASE_URL` for public avatar links.
+
+## Next steps (migration order)
+1. ✅ Step 1: this Render API — Firebase-verified identity + Mongo ledger/economy.
+2. ⏳ Step 2: Flutter app — attach Bearer token to sync; move gift / VIP / active-EXP / wallet writes to API; read wallet/profile from `/api/me`.
+3. ⏳ Step 3: web admin panel → login Firebase (or admin key), call `/api/admin/stats`, users, transactions, store-items, levels, active-rules.

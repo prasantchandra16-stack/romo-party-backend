@@ -15,11 +15,65 @@ const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
+const crypto = require('crypto');
+const { initializeApp: initFirebaseApp, getApps: getFirebaseApps } = require('firebase-admin/app');
+const { getAuth: getFirebaseAuth } = require('firebase-admin/auth');
+const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const {
+  TASK_STORAGE_KEY,
+  normalizeTask,
+  istDayKey,
+  mergeActiveRules,
+  calcActiveTaskGain,
+  levelFromExp,
+} = require('./src/rules');
+const LEVEL_THRESHOLDS = require('./src/level_thresholds.json');
 
 const PORT = process.env.PORT || 3000;
 const MONGO_URI = (process.env.MONGO_URI || process.env.MONGODB_URI || '').trim();
 const MONGO_DB = process.env.MONGO_DB || process.env.MONGODB_DB || 'romo_party';
 const ADMIN_API_KEY = (process.env.ADMIN_API_KEY || '').trim();
+const FIREBASE_PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || 'apnaclub-97b6f').trim();
+// Admin identity: either a Firebase ID token whose uid/email is listed here, or x-admin-key.
+const ADMIN_UIDS = new Set(
+  (process.env.ADMIN_UIDS || '1fJHw85OpNNNy29WQbGQjeQhjrn1')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean)
+);
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAILS || 'admin@apnaclub.com')
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+// Cloudflare R2 (optional until credentials are configured).
+const R2_ACCOUNT_ID = (process.env.R2_ACCOUNT_ID || '').trim();
+const R2_BUCKET = (process.env.R2_BUCKET || '').trim();
+const R2_ACCESS_KEY_ID = (process.env.R2_ACCESS_KEY_ID || '').trim();
+const R2_SECRET_ACCESS_KEY = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+const R2_PUBLIC_BASE_URL = (process.env.R2_PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
+
+let fbAuth = null;
+try {
+  if (!getFirebaseApps().length) initFirebaseApp({ projectId: FIREBASE_PROJECT_ID });
+  fbAuth = getFirebaseAuth();
+} catch (err) {
+  console.error('Firebase Admin init failed:', err.message);
+}
+let r2Client = null;
+if (R2_ACCOUNT_ID && R2_BUCKET && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY) {
+  r2Client = new S3Client({
+    region: 'auto',
+    endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+    credentials: { accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY },
+  });
+}
+function r2Configured() {
+  return !!r2Client;
+}
 
 const ALLOWED_ORIGINS = (
   process.env.CORS_ORIGINS ||
@@ -76,6 +130,16 @@ const userSchema = new mongoose.Schema(
     charmExp: { type: Number, default: 0 },
     activeExp: { type: Number, default: 0 },
     activeExpDate: { type: String, default: '' },
+    levelExp: { type: Number, default: 0 },
+    level: { type: Number, default: 0 },
+    expToday: { type: Number, default: 0 },
+    expDayKey: { type: String, default: '' },
+    birthday: { type: String, default: '' },
+    isHost: { type: Boolean, default: false },
+    isVerified: { type: Boolean, default: false },
+    giftReceived: { type: Number, default: 0 },
+    giftSent: { type: Number, default: 0 },
+    hostScore: { type: Number, default: 0 },
     vipExpiry: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
     lastLoginAt: { type: Date, default: Date.now },
@@ -102,8 +166,60 @@ const transactionSchema = new mongoose.Schema(
   { collection: 'transactions' }
 );
 
+const storeItemSchema = new mongoose.Schema(
+  {
+    itemId: { type: String, required: true, unique: true, index: true },
+    type: { type: String, default: 'item', index: true },
+    name: { type: String, default: '' },
+    description: { type: String, default: '' },
+    price: { type: Number, default: 0 },
+    currency: { type: String, default: 'diamonds' },
+    days: { type: Number, default: 0 },
+    assetUrl: { type: String, default: '' },
+    active: { type: Boolean, default: true, index: true },
+    sort: { type: Number, default: 0 },
+    meta: { type: Object, default: {} },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'store_items', strict: false, minimize: false }
+);
+const agencySchema = new mongoose.Schema(
+  {
+    agencyId: { type: String, required: true, unique: true, index: true },
+    name: { type: String, default: '' },
+    ownerUid: { type: String, default: '', index: true },
+    logoUrl: { type: String, default: '' },
+    description: { type: String, default: '' },
+    active: { type: Boolean, default: true },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'agencies', strict: false, minimize: false }
+);
+const levelConfigSchema = new mongoose.Schema(
+  {
+    type: { type: String, required: true, unique: true },
+    thresholds: { type: [Number], default: [] },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'levels', minimize: false }
+);
+const settingSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true, unique: true },
+    value: { type: mongoose.Schema.Types.Mixed, default: {} },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'app_config', minimize: false }
+);
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
+const StoreItem = mongoose.models.StoreItem || mongoose.model('StoreItem', storeItemSchema);
+const Agency = mongoose.models.Agency || mongoose.model('Agency', agencySchema);
+const LevelConfig = mongoose.models.LevelConfig || mongoose.model('LevelConfig', levelConfigSchema);
+const Setting = mongoose.models.Setting || mongoose.model('Setting', settingSchema);
 
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
@@ -148,15 +264,93 @@ function requireDb(res) {
   }
   return true;
 }
-function requireAdmin(req, res, next) {
-  if (!ADMIN_API_KEY) {
-    return res.status(503).json({ ok: false, error: 'ADMIN_API_KEY not configured on server' });
-  }
+function bearerToken(req) {
+  const h = req.headers.authorization || '';
+  if (!h.startsWith('Bearer ')) return '';
+  return h.slice(7).trim();
+}
+function isAdminUid(uid) {
+  return !!uid && ADMIN_UIDS.has(uid);
+}
+function isAdminEmail(email) {
+  return !!email && ADMIN_EMAILS.has(String(email).toLowerCase());
+}
+function adminKeyValid(req) {
+  if (!ADMIN_API_KEY) return false;
   const given = req.header('x-admin-key') || '';
-  if (given !== ADMIN_API_KEY) {
-    return res.status(401).json({ ok: false, error: 'Admin unauthorized' });
+  const a = Buffer.from(given);
+  const b = Buffer.from(ADMIN_API_KEY);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+async function verifyFirebaseIdToken(token) {
+  if (!fbAuth) throw httpError(503, 'Firebase auth not configured');
+  return fbAuth.verifyIdToken(token);
+}
+/** Verify Firebase ID token; req.user.uid is the ONLY trusted user identity. */
+async function requireAuth(req, res, next) {
+  try {
+    const token = bearerToken(req);
+    if (!token) return res.status(401).json({ ok: false, error: 'Firebase ID token required (Authorization: Bearer ...)' });
+    const decoded = await verifyFirebaseIdToken(token);
+    req.user = { uid: decoded.uid, email: String(decoded.email || '').toLowerCase(), decoded };
+    return next();
+  } catch (err) {
+    const status = err && err.status ? err.status : 401;
+    return res.status(status).json({
+      ok: false,
+      error: status === 401 ? 'Invalid or expired Firebase ID token' : err.message,
+    });
   }
-  next();
+}
+/** Admin = valid x-admin-key OR Firebase token whose uid/email is allow-listed. */
+async function requireAdmin(req, res, next) {
+  if (adminKeyValid(req)) {
+    req.admin = { via: 'apiKey' };
+    return next();
+  }
+  const token = bearerToken(req);
+  if (!token) {
+    return res.status(401).json({ ok: false, error: 'Admin authentication required (Firebase ID token or x-admin-key)' });
+  }
+  try {
+    const decoded = await verifyFirebaseIdToken(token);
+    const email = String(decoded.email || '').toLowerCase();
+    if (isAdminUid(decoded.uid) || isAdminEmail(email)) {
+      req.user = { uid: decoded.uid, email, decoded };
+      req.admin = { via: 'firebase' };
+      return next();
+    }
+    return res.status(403).json({ ok: false, error: 'Admin access denied' });
+  } catch (err) {
+    return res.status(401).json({ ok: false, error: 'Invalid or expired Firebase ID token' });
+  }
+}
+function canAccessUid(req, uid) {
+  return !!uid && ((req.user && req.user.uid === uid) || (req.user && (isAdminUid(req.user.uid) || isAdminEmail(req.user.email))) || !!req.admin);
+}
+
+async function loadThresholds(type) {
+  try {
+    const d = await LevelConfig.findOne({ type }).lean();
+    if (d && Array.isArray(d.thresholds) && d.thresholds.length === LEVEL_THRESHOLDS.length) {
+      return d.thresholds.map(Number);
+    }
+  } catch (_) {}
+  return LEVEL_THRESHOLDS;
+}
+async function loadActiveRules() {
+  try {
+    const d = await Setting.findOne({ key: 'level_rules' }).lean();
+    return mergeActiveRules(d && d.value ? d.value : {});
+  } catch (_) {
+    return mergeActiveRules({});
+  }
+}
+function publicUser(u) {
+  if (!u) return null;
+  const out = { ...u };
+  for (const k of ['email', 'coins', 'diamonds', 'vCoins', 'vipExpiry', 'lastTopupAt']) delete out[k];
+  return out;
 }
 async function runTx(work) {
   const session = await mongoose.startSession();
@@ -202,7 +396,7 @@ app.get('/health', async (_req, res) => {
   });
 });
 
-app.get('/api/collections', async (_req, res) => {
+app.get('/api/collections', requireAdmin, async (_req, res) => {
   try {
     if (!requireDb(res)) return;
     const cols = await mongoose.connection.db.listCollections({}, { nameOnly: true }).toArray();
@@ -218,35 +412,31 @@ app.get('/api/collections', async (_req, res) => {
 async function authSyncHandler(req, res) {
   try {
     if (!requireDb(res)) return;
+    const uid = req.user.uid; // from verified Firebase ID token — never trusted from body
     const body = req.body || {};
-    const uid = typeof body.uid === 'string' ? body.uid.trim() : '';
-    if (!uid) return res.status(400).json({ ok: false, error: 'uid is required' });
-
     const set = { lastLoginAt: new Date() };
     if (body.name !== undefined) set.name = String(body.name || '').slice(0, 120);
-    if (body.avatar !== undefined) set.avatar = String(body.avatar || '');
-    if (body.email !== undefined) set.email = String(body.email || '');
-    if (body.vipExpiry !== undefined) {
-      if (body.vipExpiry === null || body.vipExpiry === '') set.vipExpiry = null;
-      else {
-        const d = new Date(body.vipExpiry);
-        if (Number.isNaN(d.getTime())) return res.status(400).json({ ok: false, error: 'invalid vipExpiry' });
-        set.vipExpiry = d;
-      }
+    if (body.email !== undefined) set.email = String(body.email || '').slice(0, 200);
+    if (body.username !== undefined) set.username = String(body.username || '').slice(0, 60);
+    if (body.gender !== undefined) set.gender = String(body.gender || '').slice(0, 20);
+    if (body.country !== undefined) set.country = String(body.country || '').slice(0, 60);
+    if (body.birthday !== undefined) set.birthday = String(body.birthday || '').slice(0, 20);
+    if (body.age !== undefined && Number.isFinite(Number(body.age))) set.age = Number(body.age);
+    // Never accept wallet/balance/VIP values from the app. Only profile/media URL fields here.
+    const avatar = body.avatarUrl !== undefined ? body.avatarUrl : body.avatar;
+    if (avatar !== undefined) {
+      const a = String(avatar || '').trim();
+      if (a.length > 2048) return res.status(400).json({ ok: false, error: 'avatar URL too long' });
+      if (a && !/^https?:\/\//i.test(a)) return res.status(400).json({ ok: false, error: 'avatar must be an https URL (upload media to R2 first)' });
+      set.avatarUrl = a;
     }
-    // Older app build se aane wale optional fields (only used on first insert)
-    const insert = { uid, createdAt: new Date() };
-    for (const k of CURRENCIES) {
-      if (body[k] !== undefined && Number.isFinite(Number(body[k]))) set[k] = Number(body[k]);
-    }
-
+    if (body.displayId !== undefined) set.displayId = String(body.displayId || '').slice(0, 40);
     const existed = await User.exists({ uid });
     const user = await User.findOneAndUpdate(
       { uid },
-      { $set: set, $setOnInsert: insert },
+      { $set: set, $setOnInsert: { uid, createdAt: new Date() } },
       { upsert: true, new: true, setDefaultsOnInsert: true, lean: true }
     );
-
     if (!existed) {
       await Transaction.create({
         uid,
@@ -262,13 +452,25 @@ async function authSyncHandler(req, res) {
   }
 }
 
-app.post('/api/auth/sync', writeLimiter, authSyncHandler);
-app.post('/api/users/sync', writeLimiter, authSyncHandler); // old Flutter builds compat
+app.post('/api/auth/sync', writeLimiter, requireAuth, authSyncHandler);
+app.post('/api/users/sync', writeLimiter, requireAuth, authSyncHandler); // old Flutter builds compat
 
-app.get('/api/users/:uid', async (req, res) => {
+app.get('/api/users/:uid', requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
     const user = await User.findOne({ uid: req.params.uid }).lean();
+    if (!user) return res.status(404).json({ ok: false, error: 'user not found' });
+    res.json({ ok: true, user: canAccessUid(req, req.params.uid) ? user : publicUser(user) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// Logged-in user's full profile + wallet (self only).
+app.get('/api/me', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const user = await User.findOne({ uid: req.user.uid }).lean();
     if (!user) return res.status(404).json({ ok: false, error: 'user not found' });
     res.json({ ok: true, user });
   } catch (err) {
@@ -279,9 +481,10 @@ app.get('/api/users/:uid', async (req, res) => {
 // ---------------------------------------------------------------------------
 // WALLET
 // ---------------------------------------------------------------------------
-app.get('/api/wallet/:uid', async (req, res) => {
+app.get('/api/wallet/:uid', requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
+    if (!canAccessUid(req, req.params.uid)) return res.status(403).json({ ok: false, error: 'Forbidden' });
     const u = await User.findOne({ uid: req.params.uid }).lean();
     if (!u) return res.status(404).json({ ok: false, error: 'user not found' });
     res.json({
@@ -374,38 +577,70 @@ app.post('/api/wallet/recharge', writeLimiter, requireAdmin, async (req, res) =>
  * Active EXP — daily cap 200, transaction safe.
  * Body: { uid, amount }
  */
-app.post('/api/wallet/active-exp', writeLimiter, async (req, res) => {
+app.post('/api/wallet/active-exp', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
     const b = req.body || {};
-    const uid = String(b.uid || '').trim();
-    const amount = Number(b.amount);
-    if (!uid) return res.status(400).json({ ok: false, error: 'uid required' });
-    if (!Number.isFinite(amount) || amount <= 0) {
-      return res.status(400).json({ ok: false, error: 'amount must be > 0' });
+    const uid = req.user.uid; // never trust uid or amount from the client
+    const task = normalizeTask(b.task ?? b.source ?? '');
+    if (!task) {
+      return res.status(400).json({ ok: false, error: 'unknown task (checkin, listen/listening15m, speak/speaking, chat, follow, game/freeBox)' });
     }
-
-    const day = todayKey();
+    const rules = await loadActiveRules();
+    const thresholds = await loadThresholds('active');
+    const day = istDayKey();
     const out = await runTx(async (session) => {
       const u = await User.findOne({ uid }).session(session);
       if (!u) throw httpError(404, 'user not found');
-      if (u.activeExpDate !== day) {
-        u.activeExp = 0;
-        u.activeExpDate = day;
-      }
-      const room = Math.max(0, ACTIVE_EXP_DAILY_CAP - (u.activeExp || 0));
-      const add = Math.min(amount, room);
-      if (add <= 0) throw httpError(400, 'daily active exp cap (200) reached');
-      u.activeExp = (u.activeExp || 0) + add;
+      const sameDay = (u.expDayKey || u.activeExpDate) === day;
+      const dayTotal = sameDay ? Number(u.expToday) || 0 : 0;
+      const taskKey = TASK_STORAGE_KEY[task];
+      const taskTotal = sameDay ? Number(u.get('expToday_' + taskKey)) || 0 : 0;
+      const calc = calcActiveTaskGain(rules, task, dayTotal, taskTotal);
+      const add = calc.gain;
+      if (add <= 0) throw httpError(400, 'daily active exp cap reached');
+
+      const curExp = Number(u.levelExp ?? u.activeExp) || 0;
+      const newExp = curExp + add;
+      const newLevel = levelFromExp(newExp, thresholds);
+      const newDaily = dayTotal + add;
+      const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+      const nextReset = new Date(
+        Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate() + 1) - 5.5 * 60 * 60 * 1000
+      );
+      u.set('expToday_' + taskKey, taskTotal + add);
+      u.set({
+        levelExp: newExp,
+        activeExp: newExp,
+        level: newLevel,
+        activeLevel: newLevel,
+        expToday: newDaily,
+        activeDailyExp: newDaily,
+        expDayKey: day,
+        activeExpDate: day,
+        activeResetAt: nextReset,
+      });
       await u.save({ session });
       const [tx] = await Transaction.create(
-        [{ uid, type: 'active_exp', currency: 'activeExp', amount: add, balanceAfter: u.activeExp }],
+        [
+          {
+            uid,
+            type: 'active_exp',
+            currency: 'activeExp',
+            amount: add,
+            balanceAfter: newExp,
+            meta: { task, day, expToday: newDaily, taskTotal: taskTotal + add },
+          },
+        ],
         { session }
       );
       return {
         added: add,
-        activeExp: u.activeExp,
-        remaining: ACTIVE_EXP_DAILY_CAP - u.activeExp,
+        task,
+        activeExp: newExp,
+        level: newLevel,
+        expToday: newDaily,
+        remaining: Math.max(0, rules.activeDailyCap - newDaily),
         transaction: tx,
       };
     });
@@ -419,59 +654,99 @@ app.post('/api/wallet/active-exp', writeLimiter, async (req, res) => {
 // GIFT SEND — atomic wallet debit + transaction log
 // Body: { fromUid, toUid, giftId?, giftName?, price, currency?: coins|diamonds|vCoins, idempotencyKey? }
 // ---------------------------------------------------------------------------
-app.post('/api/gifts/send', writeLimiter, async (req, res) => {
+app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
     const b = req.body || {};
-    const fromUid = String(b.fromUid || '').trim();
+    const fromUid = req.user.uid; // always the verified Firebase user
     const toUid = String(b.toUid || '').trim();
     const currency = String(b.currency || 'coins');
     const price = Number(b.price);
+    const quantity = b.quantity === undefined ? 1 : Number(b.quantity);
     const idem = String(b.idempotencyKey || '').trim();
 
-    if (!fromUid || !toUid) return res.status(400).json({ ok: false, error: 'fromUid and toUid required' });
+    if (!toUid) return res.status(400).json({ ok: false, error: 'toUid is required' });
     if (fromUid === toUid) return res.status(400).json({ ok: false, error: 'cannot gift yourself' });
     if (!CURRENCIES.includes(currency)) return res.status(400).json({ ok: false, error: 'invalid currency' });
-    if (!Number.isFinite(price) || price <= 0) return res.status(400).json({ ok: false, error: 'price must be > 0' });
+    if (!Number.isSafeInteger(price) || price <= 0) return res.status(400).json({ ok: false, error: 'price must be a positive integer' });
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 999) return res.status(400).json({ ok: false, error: 'quantity must be 1..999' });
+    const total = price * quantity;
+    if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ ok: false, error: 'invalid total' });
 
     if (idem) {
-      const prev = await Transaction.findOne({ idempotencyKey: idem }).lean();
+      const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
       if (prev) return res.json({ ok: true, duplicate: true, transaction: prev });
     }
 
+    const wealthThresholds = await loadThresholds('wealth');
+    const charmThresholds = await loadThresholds('charm');
     let out;
     try {
       out = await runTx(async (session) => {
         const sender = await User.findOne({ uid: fromUid }).session(session);
         const receiver = await User.findOne({ uid: toUid }).session(session);
         if (!sender || !receiver) throw httpError(404, 'sender or receiver not found');
-        if ((sender[currency] || 0) < price) throw httpError(400, 'insufficient ' + currency);
+        if ((sender[currency] || 0) < total) throw httpError(400, 'insufficient ' + currency);
 
-        sender[currency] = (sender[currency] || 0) - price;
+        sender[currency] = (sender[currency] || 0) - total;
+        const newWealthExp = (Number(sender.wealthExp) || 0) + total;
+        sender.wealthExp = newWealthExp;
+        sender.wealthLevel = levelFromExp(newWealthExp, wealthThresholds);
+        sender.giftSent = (Number(sender.giftSent) || 0) + total;
         await sender.save({ session });
 
-        const [tx] = await Transaction.create(
+        const newCharmExp = (Number(receiver.charmExp) || 0) + total;
+        receiver.charmExp = newCharmExp;
+        receiver.charmLevel = levelFromExp(newCharmExp, charmThresholds);
+        receiver.giftReceived = (Number(receiver.giftReceived) || 0) + total;
+        receiver.hostScore = (Number(receiver.hostScore) || 0) + total;
+        await receiver.save({ session });
+
+        const [txSend, txRecv] = await Transaction.create(
           [
             {
               uid: fromUid,
               type: 'gift_send',
               currency,
-              amount: -price,
+              amount: -total,
               balanceAfter: sender[currency],
               counterpartyUid: toUid,
               giftId: String(b.giftId || ''),
               giftName: String(b.giftName || ''),
-              idempotencyKey: idem || undefined,
-              meta: { receiverWalletUnchanged: true },
+              idempotencyKey: idem ? `${idem}:send` : undefined,
+              meta: { quantity, price, wealthExp: newWealthExp, wealthLevel: sender.wealthLevel },
+            },
+            {
+              uid: toUid,
+              type: 'gift_receive',
+              currency: 'charmExp',
+              amount: total,
+              balanceAfter: newCharmExp,
+              counterpartyUid: fromUid,
+              giftId: String(b.giftId || ''),
+              giftName: String(b.giftName || ''),
+              idempotencyKey: idem ? `${idem}:receive` : undefined,
+              meta: { quantity, price, charmExp: newCharmExp, charmLevel: receiver.charmLevel, receiverCurrency: currency },
             },
           ],
           { session }
         );
-        return { wallet: { [currency]: sender[currency] }, transaction: tx };
+        return {
+          fromUid,
+          toUid,
+          price,
+          quantity,
+          total,
+          currency,
+          transaction: txSend,
+          receiverTransaction: txRecv,
+          wallet: { [currency]: sender[currency], wealthExp: newWealthExp, wealthLevel: sender.wealthLevel },
+          receiver: { charmExp: newCharmExp, charmLevel: receiver.charmLevel, giftReceived: receiver.giftReceived },
+        };
       });
     } catch (e) {
       if (e && e.code === 11000 && idem) {
-        const prev = await Transaction.findOne({ idempotencyKey: idem }).lean();
+        const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
         return res.json({ ok: true, duplicate: true, transaction: prev });
       }
       throw e;
@@ -486,11 +761,11 @@ app.post('/api/gifts/send', writeLimiter, async (req, res) => {
 // VIP PURCHASE — atomic wallet debit + vipExpiry extend + ledger
 // Body: { uid, planId?, price, currency?, days, idempotencyKey? }
 // ---------------------------------------------------------------------------
-app.post('/api/vip/purchase', writeLimiter, async (req, res) => {
+app.post('/api/vip/purchase', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
     const b = req.body || {};
-    const uid = String(b.uid || '').trim();
+    const uid = req.user.uid;
     const currency = String(b.currency || 'coins');
     const price = Number(b.price);
     const days = Number(b.days);
@@ -572,15 +847,277 @@ app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
 // ---------------------------------------------------------------------------
 // LEDGER
 // ---------------------------------------------------------------------------
-app.get('/api/transactions/:uid', async (req, res) => {
+app.get('/api/transactions/:uid', requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
+    if (!canAccessUid(req, req.params.uid)) return res.status(403).json({ ok: false, error: 'Forbidden' });
     const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
     const list = await Transaction.find({ uid: req.params.uid })
       .sort({ createdAt: -1 })
       .limit(limit)
       .lean();
     res.json({ ok: true, count: list.length, transactions: list });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// STORE ITEMS (server-side catalogue — price/currency server hi decide karta hai)
+// ---------------------------------------------------------------------------
+const STORE_ITEM_FIELDS = ['type', 'name', 'description', 'price', 'currency', 'days', 'assetUrl', 'active', 'sort', 'meta'];
+function storeItemBody(b) {
+  const out = {};
+  for (const k of STORE_ITEM_FIELDS) if (b[k] !== undefined) out[k] = b[k];
+  if (out.price !== undefined) {
+    const n = Number(out.price);
+    if (!Number.isFinite(n) || n < 0) throw httpError(400, 'invalid price');
+    out.price = n;
+  }
+  if (out.days !== undefined) {
+    const n = Number(out.days);
+    if (!Number.isFinite(n) || n < 0) throw httpError(400, 'invalid days');
+    out.days = n;
+  }
+  if (out.sort !== undefined) out.sort = Number(out.sort) || 0;
+  out.updatedAt = new Date();
+  return out;
+}
+app.get('/api/store/items', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const q = {};
+    if (req.query.type) q.type = String(req.query.type);
+    const admin = !!req.admin || isAdminUid(req.user.uid) || isAdminEmail(req.user.email);
+    if (!(admin && req.query.all === '1')) q.active = true;
+    const items = await StoreItem.find(q).sort({ sort: 1, name: 1 }).limit(300).lean();
+    res.json({ ok: true, count: items.length, items });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/admin/store-items', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const itemId = String(b.itemId || '').trim();
+    if (!itemId) return res.status(400).json({ ok: false, error: 'itemId is required' });
+    const set = storeItemBody(b);
+    const item = await StoreItem.findOneAndUpdate(
+      { itemId },
+      { $set: set, $setOnInsert: { itemId, createdAt: new Date() } },
+      { upsert: true, new: true, setDefaultsOnInsert: true, lean: true }
+    );
+    res.json({ ok: true, item });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.patch('/api/admin/store-items/:itemId', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const set = storeItemBody(req.body || {});
+    const item = await StoreItem.findOneAndUpdate({ itemId: req.params.itemId }, { $set: set }, { new: true, lean: true });
+    if (!item) return res.status(404).json({ ok: false, error: 'store item not found' });
+    res.json({ ok: true, item });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.delete('/api/admin/store-items/:itemId', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const r = await StoreItem.updateOne({ itemId: req.params.itemId }, { $set: { active: false, updatedAt: new Date() } });
+    res.json({ ok: true, matched: r.matchedCount, modified: r.modifiedCount });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// AGENCIES
+// ---------------------------------------------------------------------------
+app.get('/api/agencies', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const items = await Agency.find({ active: true }).sort({ name: 1 }).limit(200).lean();
+    res.json({ ok: true, count: items.length, agencies: items });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/admin/agencies', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const agencyId = String(b.agencyId || '').trim();
+    if (!agencyId) return res.status(400).json({ ok: false, error: 'agencyId is required' });
+    const set = { updatedAt: new Date() };
+    for (const k of ['name', 'ownerUid', 'logoUrl', 'description']) if (b[k] !== undefined) set[k] = String(b[k] || '');
+    if (b.active !== undefined) set.active = b.active === true;
+    const agency = await Agency.findOneAndUpdate(
+      { agencyId },
+      { $set: set, $setOnInsert: { agencyId, createdAt: new Date() } },
+      { upsert: true, new: true, setDefaultsOnInsert: true, lean: true }
+    );
+    res.json({ ok: true, agency });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.patch('/api/admin/agencies/:agencyId', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const set = { updatedAt: new Date() };
+    for (const k of ['name', 'ownerUid', 'logoUrl', 'description']) if (b[k] !== undefined) set[k] = String(b[k] || '');
+    if (b.active !== undefined) set.active = b.active === true;
+    const agency = await Agency.findOneAndUpdate({ agencyId: req.params.agencyId }, { $set: set }, { new: true, lean: true });
+    if (!agency) return res.status(404).json({ ok: false, error: 'agency not found' });
+    res.json({ ok: true, agency });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// LEVEL THRESHOLDS + ACTIVE EXP RULES (admin-managed Mongo config)
+// ---------------------------------------------------------------------------
+const LEVEL_TYPES = ['active', 'wealth', 'charm'];
+app.get('/api/levels', requireAuth, async (_req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const docs = await LevelConfig.find({ type: { $in: LEVEL_TYPES } }).lean();
+    const levels = {};
+    for (const t of LEVEL_TYPES) {
+      const d = docs.find((x) => x.type === t);
+      levels[t] = d && d.thresholds && d.thresholds.length === LEVEL_THRESHOLDS.length ? d.thresholds : LEVEL_THRESHOLDS;
+    }
+    res.json({ ok: true, levels });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.put('/api/admin/levels/:type', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const type = String(req.params.type || '');
+    if (!LEVEL_TYPES.includes(type)) return res.status(400).json({ ok: false, error: 'type must be active|wealth|charm' });
+    const t = req.body && req.body.thresholds;
+    if (!Array.isArray(t) || t.length !== LEVEL_THRESHOLDS.length) {
+      return res.status(400).json({ ok: false, error: `thresholds must be an array of ${LEVEL_THRESHOLDS.length} numbers` });
+    }
+    const nums = t.map(Number);
+    if (nums.some((n) => !Number.isFinite(n)) || nums[0] !== 0 || nums.some((n, i) => i > 0 && n < nums[i - 1])) {
+      return res.status(400).json({ ok: false, error: 'thresholds must be non-decreasing and start at 0' });
+    }
+    const doc = await LevelConfig.findOneAndUpdate(
+      { type },
+      { $set: { thresholds: nums, updatedAt: new Date() } },
+      { upsert: true, new: true, setDefaultsOnInsert: true, lean: true }
+    );
+    res.json({ ok: true, level: doc });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.get('/api/admin/active-rules', requireAdmin, async (_req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    res.json({ ok: true, rules: await loadActiveRules() });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.put('/api/admin/active-rules', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rules = mergeActiveRules(req.body || {});
+    const d = await Setting.findOneAndUpdate(
+      { key: 'level_rules' },
+      { $set: { value: rules, updatedAt: new Date() } },
+      { upsert: true, new: true, setDefaultsOnInsert: true, lean: true }
+    );
+    res.json({ ok: true, rules: d.value });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// Admin listing helpers (for the web admin panel).
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 100);
+    const q = String(req.query.q || '').trim();
+    const filter = q ? { $or: [{ uid: q }, { name: q }, { displayId: q }] } : {};
+    const users = await User.find(filter).sort({ lastLoginAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, count: users.length, users });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.get('/api/admin/transactions', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    const filter = req.query.uid ? { uid: String(req.query.uid) } : {};
+    const list = await Transaction.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, count: list.length, transactions: list });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// CLOUDFLARE R2 — short-lived presigned upload/download URLs (files never stored in Mongo/repo)
+// ---------------------------------------------------------------------------
+const MEDIA_KINDS = {
+  avatar: ['image/jpeg', 'image/png', 'image/webp'],
+  album: ['image/jpeg', 'image/png', 'image/webp', 'image/gif'],
+  audio: ['audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/ogg', 'audio/webm'],
+  custom_svga: ['application/octet-stream', 'binary/octet-stream'],
+};
+const MEDIA_EXT = {
+  'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif',
+  'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/aac': '.aac', 'audio/ogg': '.ogg', 'audio/webm': '.webm',
+  'application/octet-stream': '.svga', 'binary/octet-stream': '.svga',
+};
+app.post('/api/media/presign-upload', requireAuth, async (req, res) => {
+  try {
+    if (!r2Configured()) return res.status(503).json({ ok: false, error: 'R2 not configured on server' });
+    const b = req.body || {};
+    const kind = String(b.kind || 'avatar');
+    const contentType = String(b.contentType || '').toLowerCase();
+    const allowed = MEDIA_KINDS[kind];
+    if (!allowed || !allowed.includes(contentType)) return res.status(400).json({ ok: false, error: 'unsupported kind/contentType' });
+    const max = kind === 'audio' ? 20 * 1024 * 1024 : kind === 'custom_svga' ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
+    if (b.size !== undefined && (!Number.isFinite(Number(b.size)) || Number(b.size) <= 0 || Number(b.size) > max)) {
+      return res.status(400).json({ ok: false, error: 'file too large or invalid size' });
+    }
+    const key = `${kind}s/${req.user.uid}/${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}${MEDIA_EXT[contentType] || ''}`;
+    const uploadUrl = await getSignedUrl(
+      r2Client,
+      new PutObjectCommand({ Bucket: R2_BUCKET, Key: key, ContentType: contentType }),
+      { expiresIn: 300 }
+    );
+    res.json({
+      ok: true, method: 'PUT', key, contentType, uploadUrl, expiresIn: 300,
+      publicUrl: R2_PUBLIC_BASE_URL ? `${R2_PUBLIC_BASE_URL}/${key}` : null,
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/media/signed-url', requireAuth, async (req, res) => {
+  try {
+    if (!r2Configured()) return res.status(503).json({ ok: false, error: 'R2 not configured on server' });
+    const key = String((req.body || {}).key || '').trim();
+    if (!key || key.includes('..') || key.startsWith('/')) return res.status(400).json({ ok: false, error: 'invalid key' });
+    const admin = isAdminUid(req.user.uid) || isAdminEmail(req.user.email);
+    if (!admin && !key.includes(`/${req.user.uid}/`)) return res.status(403).json({ ok: false, error: 'Forbidden' });
+    const url = await getSignedUrl(r2Client, new GetObjectCommand({ Bucket: R2_BUCKET, Key: key }), { expiresIn: 300 });
+    res.json({ ok: true, url, expiresIn: 300 });
   } catch (err) {
     respondError(res, err);
   }
