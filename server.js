@@ -141,6 +141,11 @@ const userSchema = new mongoose.Schema(
     giftSent: { type: Number, default: 0 },
     hostScore: { type: Number, default: 0 },
     vipExpiry: { type: Date, default: null },
+    vipLevel: { type: Number, default: 0 },
+    vipExp: { type: Number, default: 0 },
+    vipPoints: { type: Number, default: 0 },
+    vipExpiresAt: { type: Date, default: null },
+    itemInventory: { type: mongoose.Schema.Types.Mixed },
     createdAt: { type: Date, default: Date.now },
     lastLoginAt: { type: Date, default: Date.now },
   },
@@ -648,6 +653,99 @@ app.post('/api/wallet/active-exp', writeLimiter, requireAuth, async (req, res) =
         transaction: tx,
       };
     });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// SELF DEMO TOP-UP (coin_store_screen) — server-validated packages + atomic wallet/VIP update
+// Body: { currency: 'coins'|'diamonds', amount: <total credited>, idempotencyKey }
+// ---------------------------------------------------------------------------
+const TOPUP_ALLOWED = Object.freeze({
+  coins: new Set([1000, 5000, 12000, 30000, 70000, 150000]),
+  diamonds: new Set([100, 500, 1200, 3000, 7000, 15000]),
+});
+app.post('/api/wallet/topup', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const uid = req.user.uid;
+    const currency = String(b.currency || '');
+    const amount = Number(b.amount);
+    const idem = String(b.idempotencyKey || '').trim();
+    if (!Object.prototype.hasOwnProperty.call(TOPUP_ALLOWED, currency)) {
+      return res.status(400).json({ ok: false, error: 'currency must be coins or diamonds' });
+    }
+    if (!Number.isSafeInteger(amount) || !TOPUP_ALLOWED[currency].has(amount)) {
+      return res.status(400).json({ ok: false, error: 'invalid top-up package amount' });
+    }
+    if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
+    const idemKey = `${idem}:topup`;
+    const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+    if (prev) return res.json({ ok: true, duplicate: true, transaction: prev });
+
+    let out;
+    try {
+      out = await runTx(async (session) => {
+        const u = await User.findOne({ uid }).session(session);
+        if (!u) throw httpError(404, 'user not found');
+        u[currency] = (Number(u[currency]) || 0) + amount;
+
+        const expBefore = Number(u.get('vipExp') ?? u.get('vipPoints') ?? 0) || 0;
+        const expAfter = expBefore + amount;
+        const level = Math.max(1, Math.min(8, Math.floor(expAfter / 5000) + 1));
+        const expiry = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000);
+        const expIso = expiry.toISOString().slice(0, 10);
+        const vipItems = ['vip1_frame', 'vip1_bubble', 'vip1_card', 'vip1_entry', 'vip1_roomframe', 'vip1_title'];
+        const oldInv = Array.isArray(u.toObject().itemInventory) ? u.toObject().itemInventory : [];
+        const owned = new Set(oldInv.map((x) => String(x)));
+        if (level >= 1) for (const it of vipItems) owned.add(`${it}@${expIso}`);
+        const inventory = Array.from(owned);
+
+        u.set({
+          vipExp: expAfter,
+          vipPoints: expAfter,
+          vipLevel: level,
+          vipExpiresAt: expiry,
+          itemInventory: inventory,
+        });
+        await u.save({ session });
+        const [tx] = await Transaction.create(
+          [
+            {
+              uid,
+              type: 'topup',
+              currency,
+              amount,
+              balanceAfter: u[currency],
+              idempotencyKey: idemKey,
+              meta: { demo: true, vipExp: expAfter, vipLevel: level, vipExpiresAt: expiry },
+            },
+          ],
+          { session, ordered: true }
+        );
+        return {
+          wallet: {
+            coins: u.coins || 0,
+            diamonds: u.diamonds || 0,
+            vipExp: expAfter,
+            vipPoints: expAfter,
+            vipLevel: level,
+            vipExpiresAt: expiry,
+            itemInventory: inventory,
+          },
+          transaction: tx,
+        };
+      });
+    } catch (e) {
+      if (e && e.code === 11000) {
+        const previous = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+        return res.json({ ok: true, duplicate: true, transaction: previous });
+      }
+      throw e;
+    }
     res.json({ ok: true, ...out });
   } catch (err) {
     respondError(res, err);
