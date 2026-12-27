@@ -561,7 +561,7 @@ app.post('/api/wallet/recharge', writeLimiter, requireAdmin, async (req, res) =>
         }
         u.lastTopupAt = new Date();
         await u.save({ session });
-        const txs = await Transaction.create(created, { session });
+        const txs = await Transaction.create(created, { session, ordered: true });
         return { wallet: u.toObject(), transactions: txs };
       });
     } catch (e) {
@@ -636,7 +636,7 @@ app.post('/api/wallet/active-exp', writeLimiter, requireAuth, async (req, res) =
             meta: { task, day, expToday: newDaily, taskTotal: taskTotal + add },
           },
         ],
-        { session }
+        { session, ordered: true }
       );
       return {
         added: add,
@@ -733,7 +733,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
               meta: { quantity, price, charmExp: newCharmExp, charmLevel: receiver.charmLevel, receiverCurrency: currency },
             },
           ],
-          { session }
+          { session, ordered: true }
         );
         return {
           fromUid,
@@ -811,7 +811,7 @@ app.post('/api/vip/purchase', writeLimiter, requireAuth, async (req, res) => {
               meta: { days, vipExpiry: u.vipExpiry },
             },
           ],
-          { session }
+          { session, ordered: true }
         );
         return { wallet: { [currency]: u[currency] }, vipExpiry: u.vipExpiry, transaction: tx };
       });
