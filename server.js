@@ -445,7 +445,7 @@ async function authSyncHandler(req, res) {
     const existed = await User.exists({ uid });
     const user = await User.findOneAndUpdate(
       { uid },
-      { $set: set, $setOnInsert: { uid, createdAt: new Date() } },
+      { $set: set, $setOnInsert: { uid, createdAt: new Date(), coins: 1500, diamonds: 500 } },
       { upsert: true, new: true, setDefaultsOnInsert: true, lean: true }
     );
     if (!existed) {
@@ -454,7 +454,7 @@ async function authSyncHandler(req, res) {
         type: 'auth_sync',
         currency: 'profile',
         amount: 0,
-        meta: { name: user.name || '', created: true },
+        meta: { name: user.name || '', created: true, signupBonus: { coins: 1500, diamonds: 500 } },
       });
     }
     res.json({ ok: true, created: !existed, user });
