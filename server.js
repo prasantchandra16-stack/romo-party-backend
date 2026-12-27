@@ -1050,7 +1050,30 @@ function welcomeInventory(u) {
   };
 }
 
-// Body: {rewardType:'daily_streak', idempotencyKey}
+function numList(v) {
+  if (Array.isArray(v)) return v.map((x) => Number(x)).filter((x) => Number.isFinite(x));
+  return [];
+}
+function levelRewardState(udoc) {
+  const o = udoc && typeof udoc.toObject === 'function' ? udoc.toObject() : (udoc || {});
+  return {
+    wallet: { ...rewardWallet(o), backpackCoins: Number(o.backpackCoins) || 0, backpackDiamonds: Number(o.backpackDiamonds) || 0 },
+    fields: {
+      avatarFrame: o.avatarFrame || '',
+      frameExpiresAt: o.frameExpiresAt || null,
+      entryEffect: o.entryEffect || '',
+      entryExpiresAt: o.entryExpiresAt || null,
+      chatColor: o.chatColor || '',
+      activeTitle: o.activeTitle || '',
+    },
+    levelClaimed: numList(o.levelClaimed),
+    claimedRewards: asStringList(o.claimedRewards),
+    backpackCoins: Number(o.backpackCoins) || 0,
+    backpackDiamonds: Number(o.backpackDiamonds) || 0,
+  };
+}
+
+// Body: {rewardType:'daily_streak'|'welcome_gift'|'level_milestones', idempotencyKey}
 // Server keeps streak + lastClaimAt + coins in Mongo. Same IST day -> alreadyClaimed (no credit).
 app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
   try {
@@ -1059,7 +1082,7 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
     const type = String(b.rewardType || '');
     const uid = req.user.uid;
     const idem = String(b.idempotencyKey || '').trim();
-    if (type !== 'daily_streak' && type !== 'welcome_gift') return res.status(400).json({ ok: false, error: 'unsupported rewardType' });
+    if (type !== 'daily_streak' && type !== 'welcome_gift' && type !== 'level_milestones') return res.status(400).json({ ok: false, error: 'unsupported rewardType' });
     if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
     const idemKey = `${idem}:reward:${type}`;
     const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
@@ -1073,6 +1096,20 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
           reward: { coins: prev.amount || 0, maxDays: WELCOME_GIFT_MAX_DAYS, items: WELCOME_GIFT_ITEMS },
           wallet: u ? rewardWallet(u) : null,
           inventory: welcomeInventory(u),
+          transaction: prev,
+        });
+      }
+      if (type === 'level_milestones') {
+        return res.json({
+          ok: true,
+          replayed: true,
+          rewardType: 'level_milestones',
+          reward: {
+            levels: numList(prev.meta && prev.meta.levels),
+            coins: (prev.meta && prev.meta.coins) || 0,
+            diamonds: (prev.meta && prev.meta.diamonds) || 0,
+          },
+          ...(u ? levelRewardState(u) : {}),
           transaction: prev,
         });
       }
@@ -1143,6 +1180,55 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
           inventory: welcomeInventory(u.toObject()),
           transaction: tx,
         };
+      });
+      return res.json({ ok: true, ...out });
+    }
+
+    if (type === 'level_milestones') {
+      const setting = await Setting.findOne({ key: 'level_tiers' }).lean();
+      const milestones = Array.isArray(setting && setting.value && setting.value.milestones) ? setting.value.milestones : [];
+      const out = await runTx(async (session) => {
+        const u = await User.findOne({ uid }).session(session);
+        if (!u) throw httpError(404, 'user not found');
+        const level = Number(u.level) || 0;
+        const oldClaimed = new Set(numList(u.get('levelClaimed')));
+        for (const s of asStringList(u.get('claimedRewards'))) {
+          if (s.startsWith('active_')) { const n = Number(s.slice(7)); if (Number.isFinite(n)) oldClaimed.add(n); }
+        }
+        const granted = [];
+        let totalCoins = 0, totalGems = 0;
+        const now = new Date();
+        for (const m of milestones) {
+          const ml = Number(m.level) || 0;
+          if (ml <= 0 || ml > level || oldClaimed.has(ml)) continue;
+          const coins = Number(m.coins) || 0;
+          const gems = Number(m.diamonds) || 0;
+          if (coins > 0) { totalCoins += coins; u.set('backpackCoins', (Number(u.get('backpackCoins')) || 0) + coins); }
+          if (gems > 0) { totalGems += gems; u.set('backpackDiamonds', (Number(u.get('backpackDiamonds')) || 0) + gems); }
+          const frameRef = String(m.frameRef || '');
+          const frameDays = Number(m.frameDays) || 0;
+          if (frameRef) { u.set('avatarFrame', frameRef); u.set('frameExpiresAt', frameDays > 0 ? new Date(now.getTime() + frameDays * 86400000) : null); }
+          const entryRef = String(m.entryRef || '');
+          const entryDays = Number(m.entryDays) || 0;
+          if (entryRef) { u.set('entryEffect', entryRef); u.set('entryExpiresAt', entryDays > 0 ? new Date(now.getTime() + entryDays * 86400000) : null); }
+          if (m.chatColor) u.set('chatColor', String(m.chatColor));
+          if (m.title) u.set('activeTitle', String(m.title));
+          granted.push(ml);
+        }
+        if (!granted.length) {
+          return { alreadyClaimed: true, rewardType: 'level_milestones', reward: { levels: [], coins: 0, diamonds: 0 }, ...levelRewardState(u) };
+        }
+        const allClaimed = Array.from(new Set([...oldClaimed, ...granted])).sort((a, b) => a - b);
+        const oldRewardNames = asStringList(u.get('claimedRewards'));
+        u.set('levelClaimed', allClaimed);
+        u.set('claimedRewards', Array.from(new Set([...oldRewardNames, ...granted.map((n) => 'active_' + n)])));
+        u.set('updatedAt', now);
+        await u.save({ session });
+        const [tx] = await Transaction.create(
+          [{ uid, type: 'reward_level_milestones', currency: 'backpack', amount: totalCoins + totalGems, balanceAfter: Number(u.get('backpackCoins')) || 0, idempotencyKey: idemKey, meta: { levels: granted, coins: totalCoins, diamonds: totalGems } }],
+          { session, ordered: true }
+        );
+        return { rewardType: 'level_milestones', reward: { levels: granted, coins: totalCoins, diamonds: totalGems }, ...levelRewardState(u), transaction: tx };
       });
       return res.json({ ok: true, ...out });
     }
@@ -1566,6 +1652,26 @@ app.put('/api/admin/levels/:type', requireAdmin, async (req, res) => {
     respondError(res, err);
   }
 });
+app.get('/api/admin/settings/:key', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const key = String(req.params.key || '').trim();
+    const d = await Setting.findOne({ key }).lean();
+    if (!d) return res.status(404).json({ ok: false, error: 'setting not found' });
+    res.json({ ok: true, key, value: d.value, updatedAt: d.updatedAt });
+  } catch (err) { respondError(res, err); }
+});
+app.put('/api/admin/settings/:key', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const key = String(req.params.key || '').trim();
+    if (!key) return res.status(400).json({ ok: false, error: 'key required' });
+    const value = (req.body && req.body.value !== undefined) ? req.body.value : req.body;
+    const d = await Setting.findOneAndUpdate({ key }, { $set: { value, updatedAt: new Date() } }, { upsert: true, new: true, setDefaultsOnInsert: true, lean: true });
+    res.json({ ok: true, key, value: d.value, updatedAt: d.updatedAt });
+  } catch (err) { respondError(res, err); }
+});
+
 app.get('/api/admin/active-rules', requireAdmin, async (_req, res) => {
   try {
     if (!requireDb(res)) return;
