@@ -85,6 +85,7 @@ Step-2 (Flutter patch) will add the Bearer token to sync and move financial writ
 | POST | `/api/gifts/send` | self only. `{toUid, giftId?, giftName?, price, quantity?, currency?, idempotencyKey?}`. Sender coins debit → **sender wealthExp**; receiver **charmExp, giftReceived, hostScore**. Two ledger entries, one MongoDB transaction. |
 | POST | `/api/vip/purchase` | self only. Existing body `{planId?, price, currency?, days, idempotencyKey?}` (legacy priced payload still supported until store catalog migration) |
 | POST | `/api/wallet/active-exp` | self only. Body `{task}`. Server rule: rates/limits from `app_config/level_rules` (Mongo `app_config` collection, key `level_rules`), fallback defaults checkin 20, listening15m 10/60, speaking 15/60, chat 2/20, follow 10/20, freeBox 20/20, daily 200. IST day reset. Returns `{added, activeExp, level, expToday, remaining}` |
+| POST | `/api/wallet/topup` | self demo top-up from Coin Store. `{currency:"coins"|"diamonds", amount, idempotencyKey}`; server validates amount against package sizes (coins 1000/5000/12000/30000/70000/150000, diamonds 100/500/1200/3000/7000/15000), atomically adds balance + VIP exp/level/expiry/inventory, ledger `topup`, idempotent |
 | GET | `/api/transactions/:uid?limit=20` | self or admin |
 
 ### Levels / store / agencies (admin manages in Mongo)

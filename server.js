@@ -667,6 +667,20 @@ const TOPUP_ALLOWED = Object.freeze({
   coins: new Set([1000, 5000, 12000, 30000, 70000, 150000]),
   diamonds: new Set([100, 500, 1200, 3000, 7000, 15000]),
 });
+function topupWalletSnapshot(u) {
+  if (!u) return null;
+  const inv = Array.isArray(u.itemInventory) ? u.itemInventory : [];
+  const vipExp = Number(u.vipExp ?? u.vipPoints ?? 0) || 0;
+  return {
+    coins: Number(u.coins) || 0,
+    diamonds: Number(u.diamonds) || 0,
+    vipExp,
+    vipPoints: vipExp,
+    vipLevel: Number(u.vipLevel) || 0,
+    vipExpiresAt: u.vipExpiresAt || null,
+    itemInventory: inv,
+  };
+}
 app.post('/api/wallet/topup', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
@@ -678,13 +692,18 @@ app.post('/api/wallet/topup', writeLimiter, requireAuth, async (req, res) => {
     if (!Object.prototype.hasOwnProperty.call(TOPUP_ALLOWED, currency)) {
       return res.status(400).json({ ok: false, error: 'currency must be coins or diamonds' });
     }
-    if (!Number.isSafeInteger(amount) || !TOPUP_ALLOWED[currency].has(amount)) {
+    // base pack amount + admin-configured bonus accepted: base <= total <= 1.5*base
+    const topupOk = Number.isSafeInteger(amount) && Array.from(TOPUP_ALLOWED[currency]).some((base) => amount >= base && amount <= Math.floor(base * 1.5));
+    if (!topupOk) {
       return res.status(400).json({ ok: false, error: 'invalid top-up package amount' });
     }
     if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
     const idemKey = `${idem}:topup`;
     const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
-    if (prev) return res.json({ ok: true, duplicate: true, transaction: prev });
+    if (prev) {
+      const cur = await User.findOne({ uid }).lean();
+      return res.json({ ok: true, duplicate: true, transaction: prev, wallet: topupWalletSnapshot(cur) });
+    }
 
     let out;
     try {
@@ -742,7 +761,8 @@ app.post('/api/wallet/topup', writeLimiter, requireAuth, async (req, res) => {
     } catch (e) {
       if (e && e.code === 11000) {
         const previous = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
-        return res.json({ ok: true, duplicate: true, transaction: previous });
+        const cur = await User.findOne({ uid }).lean();
+        return res.json({ ok: true, duplicate: true, transaction: previous, wallet: topupWalletSnapshot(cur) });
       }
       throw e;
     }
