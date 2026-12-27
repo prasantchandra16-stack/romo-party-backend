@@ -1025,6 +1025,29 @@ function rewardWallet(u) {
   };
 }
 
+const WELCOME_GIFT_ITEMS = Object.freeze([
+  { itemId: 'sf_blue_white_ring_35', type: 'frame', name: 'Welcome Avatar Frame', days: 5 },
+  { itemId: 'se_orange_road_car_03', type: 'effect', name: 'Welcome Entry Effect', days: 5 },
+  { itemId: 'em_gold_banner', type: 'entry_message', name: 'Welcome Name Entry', days: 5 },
+]);
+const WELCOME_GIFT_COINS = 1500;
+const WELCOME_GIFT_MAX_DAYS = 5;
+
+function asStringList(v) {
+  if (Array.isArray(v)) return v.map((x) => String(x));
+  if (typeof v === 'string' && v.trim()) return [v.trim()];
+  return [];
+}
+function welcomeInventory(u) {
+  let exp = u && u.itemExpiry;
+  if (!exp || typeof exp !== 'object' || Array.isArray(exp)) exp = {};
+  return {
+    frameInventory: asStringList(u && u.frameInventory),
+    itemInventory: asStringList(u && u.itemInventory),
+    itemExpiry: exp,
+  };
+}
+
 // Body: {rewardType:'daily_streak', idempotencyKey}
 // Server keeps streak + lastClaimAt + coins in Mongo. Same IST day -> alreadyClaimed (no credit).
 app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
@@ -1034,12 +1057,23 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
     const type = String(b.rewardType || '');
     const uid = req.user.uid;
     const idem = String(b.idempotencyKey || '').trim();
-    if (type !== 'daily_streak') return res.status(400).json({ ok: false, error: 'unsupported rewardType' });
+    if (type !== 'daily_streak' && type !== 'welcome_gift') return res.status(400).json({ ok: false, error: 'unsupported rewardType' });
     if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
-    const idemKey = `${idem}:reward:daily_streak`;
+    const idemKey = `${idem}:reward:${type}`;
     const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
     if (prev) {
       const u = await User.findOne({ uid }).lean();
+      if (type === 'welcome_gift') {
+        return res.json({
+          ok: true,
+          replayed: true,
+          rewardType: 'welcome_gift',
+          reward: { coins: prev.amount || 0, maxDays: WELCOME_GIFT_MAX_DAYS, items: WELCOME_GIFT_ITEMS },
+          wallet: u ? rewardWallet(u) : null,
+          inventory: welcomeInventory(u),
+          transaction: prev,
+        });
+      }
       return res.json({
         ok: true,
         replayed: true,
@@ -1050,6 +1084,65 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
         wallet: u ? rewardWallet(u) : null,
         transaction: prev,
       });
+    }
+
+    if (type === 'welcome_gift') {
+      const out = await runTx(async (session) => {
+        const u = await User.findOne({ uid }).session(session);
+        if (!u) throw httpError(404, 'user not found');
+        if (u.welcomeShown === true || u.welcomeClaimedAt) {
+          return { alreadyClaimed: true, rewardType: 'welcome_gift', wallet: rewardWallet(u), inventory: welcomeInventory(u.toObject()) };
+        }
+        const inv = welcomeInventory(u.toObject());
+        const now = new Date();
+        const expAt = new Date(now.getTime() + WELCOME_GIFT_MAX_DAYS * 24 * 60 * 60 * 1000);
+        const frames = new Set(inv.frameInventory);
+        const items = new Set(inv.itemInventory);
+        const expiry = { ...inv.itemExpiry };
+        for (const it of WELCOME_GIFT_ITEMS) {
+          if (it.type === 'frame') frames.add(it.itemId);
+          else items.add(it.itemId);
+          expiry[it.itemId] = expAt.toISOString();
+        }
+        u.coins = (Number(u.coins) || 0) + WELCOME_GIFT_COINS;
+        u.welcomeShown = true;
+        u.welcomeClaimedAt = now;
+        u.set({
+          frameInventory: Array.from(frames),
+          itemInventory: Array.from(items),
+          itemExpiry: expiry,
+          welcomeShown: true,
+          welcomeClaimedAt: now,
+          updatedAt: now,
+        });
+        await u.save({ session });
+        const [tx] = await Transaction.create(
+          [
+            {
+              uid,
+              type: 'reward_welcome_gift',
+              currency: 'coins',
+              amount: WELCOME_GIFT_COINS,
+              balanceAfter: u.coins,
+              idempotencyKey: idemKey,
+              meta: { rewardKey: 'welcome_gift', items: WELCOME_GIFT_ITEMS.map((x) => x.itemId), maxDays: WELCOME_GIFT_MAX_DAYS },
+            },
+          ],
+          { session, ordered: true }
+        );
+        return {
+          rewardType: 'welcome_gift',
+          reward: {
+            coins: WELCOME_GIFT_COINS,
+            maxDays: WELCOME_GIFT_MAX_DAYS,
+            items: WELCOME_GIFT_ITEMS.map((x) => ({ ...x, expiresAt: expAt.toISOString() })),
+          },
+          wallet: rewardWallet(u),
+          inventory: welcomeInventory(u.toObject()),
+          transaction: tx,
+        };
+      });
+      return res.json({ ok: true, ...out });
     }
 
     const today = istDayKey(new Date());
