@@ -146,6 +146,8 @@ const userSchema = new mongoose.Schema(
     vipPoints: { type: Number, default: 0 },
     vipExpiresAt: { type: Date, default: null },
     itemInventory: { type: mongoose.Schema.Types.Mixed },
+    streak: { type: Number, default: 0 },
+    lastClaimAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
     lastLoginAt: { type: Date, default: Date.now },
   },
@@ -997,6 +999,107 @@ app.get('/api/transactions/:uid', requireAuth, async (req, res) => {
       .limit(limit)
       .lean();
     res.json({ ok: true, count: list.length, transactions: list });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// REWARDS — server-authoritative once-per-day / once-ever claims
+// ---------------------------------------------------------------------------
+function dateMaybe(v) {
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v;
+  if (typeof v === 'string' || typeof v === 'number') {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  return null;
+}
+function rewardWallet(u) {
+  return {
+    coins: Number(u.coins) || 0,
+    diamonds: Number(u.diamonds) || 0,
+    vipExp: Number(u.vipExp ?? u.vipPoints ?? 0) || 0,
+    activeExp: Number(u.levelExp ?? u.activeExp ?? 0) || 0,
+    level: Number(u.level) || 0,
+  };
+}
+
+// Body: {rewardType:'daily_streak', idempotencyKey}
+// Server keeps streak + lastClaimAt + coins in Mongo. Same IST day -> alreadyClaimed (no credit).
+app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const type = String(b.rewardType || '');
+    const uid = req.user.uid;
+    const idem = String(b.idempotencyKey || '').trim();
+    if (type !== 'daily_streak') return res.status(400).json({ ok: false, error: 'unsupported rewardType' });
+    if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
+    const idemKey = `${idem}:reward:daily_streak`;
+    const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+    if (prev) {
+      const u = await User.findOne({ uid }).lean();
+      return res.json({
+        ok: true,
+        replayed: true,
+        rewardType: 'daily_streak',
+        reward: { coins: prev.amount || 0, day: (prev.meta && prev.meta.day) || 0 },
+        streak: u ? Number(u.streak) || 0 : 0,
+        lastClaimAt: u ? u.lastClaimAt || null : null,
+        wallet: u ? rewardWallet(u) : null,
+        transaction: prev,
+      });
+    }
+
+    const today = istDayKey(new Date());
+    const out = await runTx(async (session) => {
+      const u = await User.findOne({ uid }).session(session);
+      if (!u) throw httpError(404, 'user not found');
+      const last = dateMaybe(u.lastClaimAt);
+      const lastKey = last ? istDayKey(last) : '';
+      const oldStreak = Number(u.streak) || 0;
+      if (lastKey === today) {
+        return {
+          alreadyClaimed: true,
+          rewardType: 'daily_streak',
+          reward: { coins: 0, day: oldStreak || 0 },
+          streak: oldStreak,
+          lastClaimAt: last,
+          wallet: rewardWallet(u),
+        };
+      }
+      const day = (oldStreak % 7) + 1;
+      const rewardCoins = 100 * day;
+      u.coins = (Number(u.coins) || 0) + rewardCoins;
+      u.streak = day;
+      u.lastClaimAt = new Date();
+      u.set('updatedAt', new Date());
+      await u.save({ session });
+      const [tx] = await Transaction.create(
+        [
+          {
+            uid,
+            type: 'reward_daily_streak',
+            currency: 'coins',
+            amount: rewardCoins,
+            balanceAfter: u.coins,
+            idempotencyKey: idemKey,
+            meta: { day, streak: day, dayKey: today },
+          },
+        ],
+        { session, ordered: true }
+      );
+      return {
+        rewardType: 'daily_streak',
+        reward: { coins: rewardCoins, day },
+        streak: day,
+        lastClaimAt: u.lastClaimAt,
+        wallet: rewardWallet(u),
+        transaction: tx,
+      };
+    });
+    res.json({ ok: true, ...out });
   } catch (err) {
     respondError(res, err);
   }
