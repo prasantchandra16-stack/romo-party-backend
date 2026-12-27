@@ -797,7 +797,17 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
 
     if (idem) {
       const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
-      if (prev) return res.json({ ok: true, duplicate: true, transaction: prev });
+      if (prev) {
+        const sender = await User.findOne({ uid: fromUid }).lean();
+        const receiver = await User.findOne({ uid: toUid }).lean();
+        return res.json({
+          ok: true,
+          duplicate: true,
+          transaction: prev,
+          wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
+          receiver: receiver ? { charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
+        });
+      }
     }
 
     const wealthThresholds = await loadThresholds('wealth');
@@ -862,14 +872,22 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
           currency,
           transaction: txSend,
           receiverTransaction: txRecv,
-          wallet: { [currency]: sender[currency], wealthExp: newWealthExp, wealthLevel: sender.wealthLevel },
-          receiver: { charmExp: newCharmExp, charmLevel: receiver.charmLevel, giftReceived: receiver.giftReceived },
+          wallet: { [currency]: sender[currency], wealthExp: newWealthExp, wealthLevel: sender.wealthLevel, giftSent: sender.giftSent },
+          receiver: { charmExp: newCharmExp, charmLevel: receiver.charmLevel, giftReceived: receiver.giftReceived, hostScore: receiver.hostScore },
         };
       });
     } catch (e) {
       if (e && e.code === 11000 && idem) {
         const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
-        return res.json({ ok: true, duplicate: true, transaction: prev });
+        const sender = await User.findOne({ uid: fromUid }).lean();
+        const receiver = await User.findOne({ uid: toUid }).lean();
+        return res.json({
+          ok: true,
+          duplicate: true,
+          transaction: prev,
+          wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
+          receiver: receiver ? { charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
+        });
       }
       throw e;
     }
