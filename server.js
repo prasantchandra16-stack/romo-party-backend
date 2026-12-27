@@ -1271,6 +1271,132 @@ app.delete('/api/admin/store-items/:itemId', requireAdmin, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// STORE PURCHASE — server validates item price/duration from Mongo store_items
+// Body: { itemId, days: 7|30|90, idempotencyKey }
+// ---------------------------------------------------------------------------
+const STORE_DURATIONS = Object.freeze([7, 30, 90]);
+const STORE_MULT = Object.freeze({ 7: 1, 30: 3, 90: 8 });
+function storeEquipField(type) {
+  switch (type) {
+    case 'avatar_frame': return 'avatarFrame';
+    case 'chat_bubble': return 'chatBubble';
+    case 'entry_message': return 'entryMessage';
+    case 'ride': return 'rideEffect';
+    case 'entry_effect': return 'entryEffect';
+    default: return '';
+  }
+}
+app.post('/api/store/purchase', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const uid = req.user.uid;
+    const itemId = String(b.itemId || '').trim();
+    const days = Number(b.days);
+    const idem = String(b.idempotencyKey || '').trim();
+    if (!itemId) return res.status(400).json({ ok: false, error: 'itemId is required' });
+    if (!STORE_DURATIONS.includes(days)) return res.status(400).json({ ok: false, error: 'days must be 7, 30 or 90' });
+    if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
+
+    const item = await StoreItem.findOne({ itemId, active: true }).lean();
+    if (!item) return res.status(404).json({ ok: false, error: 'store item not found or inactive' });
+    const meta = item.meta && typeof item.meta === 'object' ? item.meta : {};
+    let price = 0;
+    if (meta.durationPrices && typeof meta.durationPrices === 'object') {
+      const v = Number(meta.durationPrices[String(days)]);
+      if (Number.isFinite(v) && v > 0) price = v;
+    }
+    if (!price) price = Math.round((Number(item.price) || 0) * (STORE_MULT[days] || 1));
+    if (!Number.isSafeInteger(price) || price <= 0) return res.status(400).json({ ok: false, error: 'invalid store price config' });
+
+    const idemKey = `${idem}:store`;
+    const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+    if (prev) {
+      const u = await User.findOne({ uid }).lean();
+      return res.json({
+        ok: true,
+        duplicate: true,
+        transaction: prev,
+        itemId,
+        price: Math.abs(Number(prev.amount) || price),
+        days: (prev.meta && prev.meta.days) || days,
+        type: item.type,
+        fields: (prev.meta && prev.meta.fields) || {},
+        wallet: rewardWallet(u),
+        inventory: welcomeInventory(u),
+      });
+    }
+
+    const type = String(item.type || '');
+    const field = storeEquipField(type);
+    const ref = String(meta.builtin || meta.svgaUrl || item.assetUrl || '').trim() || `fb:${itemId}`;
+    let out;
+    try {
+      out = await runTx(async (session) => {
+        const u = await User.findOne({ uid }).session(session);
+        if (!u) throw httpError(404, 'user not found');
+        const oldCoins = Number(u.coins) || 0;
+        if (oldCoins < price) throw httpError(400, 'insufficient coins');
+        const inv = welcomeInventory(u.toObject());
+        const expiry = { ...inv.itemExpiry, [itemId]: new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString() };
+        const fields = {};
+        if (field) {
+          fields[field] = ref;
+          u.set(field, ref);
+        }
+        if (type === 'avatar_frame') {
+          const frames = inv.frameInventory.includes(itemId) ? inv.frameInventory : [...inv.frameInventory, itemId];
+          u.set('frameInventory', frames);
+          u.set('frameId', itemId);
+          fields.frameId = itemId;
+        } else {
+          const items = inv.itemInventory.includes(itemId) ? inv.itemInventory : [...inv.itemInventory, itemId];
+          u.set('itemInventory', items);
+        }
+        u.set('itemExpiry', expiry);
+        u.coins = oldCoins - price;
+        u.set('updatedAt', new Date());
+        await u.save({ session });
+        const [tx] = await Transaction.create(
+          [
+            {
+              uid,
+              type: 'store_purchase',
+              currency: 'coins',
+              amount: -price,
+              balanceAfter: u.coins,
+              idempotencyKey: idemKey,
+              meta: { itemId, days, itemType: type, fields },
+            },
+          ],
+          { session, ordered: true }
+        );
+        return {
+          itemId,
+          price,
+          days,
+          type,
+          fields,
+          wallet: rewardWallet(u),
+          inventory: welcomeInventory(u.toObject()),
+          transaction: tx,
+        };
+      });
+    } catch (e) {
+      if (e && e.code === 11000) {
+        const previous = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+        const u = await User.findOne({ uid }).lean();
+        return res.json({ ok: true, duplicate: true, transaction: previous, itemId, price, days, type, fields: (previous && previous.meta && previous.meta.fields) || {}, wallet: rewardWallet(u), inventory: welcomeInventory(u) });
+      }
+      throw e;
+    }
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // AGENCIES
 // ---------------------------------------------------------------------------
 app.get('/api/agencies', requireAuth, async (req, res) => {
