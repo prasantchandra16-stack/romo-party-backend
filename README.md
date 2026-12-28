@@ -78,7 +78,7 @@ render.yaml                 Render web-service blueprint
 | POST | `/api/chats/:chatId/unread` | self. `{action:'send', targetUid, muted?}` or `{action:'clear'}`; server counters in `chat_counters`; returns affected `unread_*` fields. |
 | POST | `/api/cp/water` | self. `{targetUid, bondId?}`; target `cpExp +50`, `cpLastWater`; optional `cp_bond_counters` cpExp/loveTreeWateredBy snapshot. |
 | POST | `/api/cp/bless` | self. `{targetUid, bondId?}`; target `cpBlessings +1`; optional bond blessingsCount snapshot. |
-| POST | `/api/rooms/:roomId/presence` | self. `{action:'join'\|'leave'}`; increments/decrements `room_economy.listeners` (clamped at 0), returns listeners. |
+| POST | `/api/rooms/:roomId/presence` | self. `{action:'join'\|'leave'\|'reset'}`; increments/decrements `room_economy.listeners` (clamped at 0) or resets to 0 when the host ends the room; returns listeners. |
 | POST | `/api/rooms/:roomId/weekly-seat` | self. `{seatKey}`; resets that seat's weekly diamonds in Mongo, returns `weekly_stats`. |
 | POST | `/api/rewards/claim` | self. `{rewardType, idempotencyKey}`. Types: `daily_streak` (IST day safe, 100×day coins), `welcome_gift` (one-time 1500 coins + 3 starter items), `level_milestones` (all unclaimed milestones ≤ user level: backpack coins/diamonds, frame/entry/chatColor/title), `daily_bonus` (pending × `bonusRate`, default 0.02, min 100 pending). Replay-safe with idempotency keys. |
 | POST | `/api/vip/purchase` | legacy priced VIP payload retained for compatibility; current app uses `/api/wallet/topup` packages |
