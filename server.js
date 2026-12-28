@@ -886,6 +886,9 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     const total = price * quantity;
     if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ ok: false, error: 'invalid total' });
     const hostUid = String(b.hostUid || '').trim();
+    // Room gifts credit the receiver's coins (legacy room watcher did this
+    // client-side). New clients can opt out with creditReceiver:false.
+    const creditReceiver = b.creditReceiver !== false;
 
     if (idem) {
       const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
@@ -902,7 +905,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
           duplicate: true,
           transaction: prev,
           wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
-          receiver: receiver ? { charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
+          receiver: receiver ? { coins: receiver.coins || 0, charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
           hostBonus,
         });
       }
@@ -930,6 +933,11 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
         receiver.charmLevel = levelFromExp(newCharmExp, charmThresholds);
         receiver.giftReceived = (Number(receiver.giftReceived) || 0) + total;
         receiver.hostScore = (Number(receiver.hostScore) || 0) + total;
+        const newReceiverCoins = (Number(receiver.coins) || 0) + (creditReceiver ? total : 0);
+        if (creditReceiver) {
+          receiver.coins = newReceiverCoins;
+          receiver.updatedAt = new Date();
+        }
         await receiver.save({ session });
 
         let hostBonus = null;
@@ -944,8 +952,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
           }
         }
 
-        const [txSend, txRecv] = await Transaction.create(
-          [
+        const txRows = [
             {
               uid: fromUid,
               type: 'gift_send',
@@ -970,9 +977,22 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
               idempotencyKey: idem ? `${idem}:receive` : undefined,
               meta: { quantity, price, charmExp: newCharmExp, charmLevel: receiver.charmLevel, receiverCurrency: currency },
             },
-          ],
-          { session, ordered: true }
-        );
+        ];
+        if (creditReceiver) {
+          txRows.push({
+            uid: toUid,
+            type: 'gift_receive_coins',
+            currency: 'coins',
+            amount: total,
+            balanceAfter: newReceiverCoins,
+            counterpartyUid: fromUid,
+            giftId: String(b.giftId || ''),
+            giftName: String(b.giftName || ''),
+            idempotencyKey: idem ? `${idem}:receive_coins` : undefined,
+            meta: { quantity, price, giftCurrency: currency, source: 'gift' },
+          });
+        }
+        const [txSend, txRecv, txRecvCoins] = await Transaction.create(txRows, { session, ordered: true });
         return {
           fromUid,
           toUid,
@@ -982,8 +1002,10 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
           currency,
           transaction: txSend,
           receiverTransaction: txRecv,
+          receiverCoinsTransaction: txRecvCoins || null,
+          creditReceiver,
           wallet: { [currency]: sender[currency], wealthExp: newWealthExp, wealthLevel: sender.wealthLevel, giftSent: sender.giftSent },
-          receiver: { charmExp: newCharmExp, charmLevel: receiver.charmLevel, giftReceived: receiver.giftReceived, hostScore: receiver.hostScore },
+          receiver: { coins: newReceiverCoins, charmExp: newCharmExp, charmLevel: receiver.charmLevel, giftReceived: receiver.giftReceived, hostScore: receiver.hostScore },
           hostBonus,
         };
       });
@@ -1002,7 +1024,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
           duplicate: true,
           transaction: prev,
           wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
-          receiver: receiver ? { charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
+          receiver: receiver ? { coins: receiver.coins || 0, charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
           hostBonus,
         });
       }
