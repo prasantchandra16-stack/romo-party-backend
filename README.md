@@ -67,8 +67,19 @@ render.yaml                 Render web-service blueprint
 | POST | `/api/wallet/recharge` | admin. `{uid, coins?, diamonds?, vCoins?, note?, idempotencyKey?}` atomic + ledger |
 | POST | `/api/wallet/topup` | self demo Coin Store top-up. `{currency:"coins"\|"diamonds", amount, idempotencyKey}`; validates package sizes, adds VIP exp/level/expiry/inventory, ledger `topup`, idempotent |
 | POST | `/api/wallet/active-exp` | self. `{task}`; server computes task EXP/limits (checkin, listening, speaking, chat, follow, freeBox/game, daily cap 200 IST). Rules in Mongo `app_config.level_rules`, overridable via `/api/admin/active-rules`. |
-| POST | `/api/gifts/send` | self. `{toUid, giftId?, giftName?, price, quantity?, currency?, hostUid?, roomId?, creditReceiver?, idempotencyKey?}`. In one Mongo transaction: sender coins debit, sender `wealthExp`/`wealthLevel`/`giftSent`; receiver `charmExp`/`charmLevel`/`giftReceived`/`hostScore`; receiver **coins** credit when `creditReceiver !== false` (**default true**; `gift_receive_coins` ledger row); optional host daily-bonus pool update (`hostUid`) with `bonusPool`/`bonusPending`/`bonusPoolDate`; sender/receiver/host **rank counters** (`wealth_*`, `charm_*`, `host_*`, `rising_*` today/week/month/all) + sender `giftSentToday/Week/Month`; room economy (`room_economy`): `giftCoins`, `giftCount`, room rank counters, and on level-up host **diamonds + roomRewards** (`room_level_reward` ledger row). Response has `wallet`, `receiver`, `hostBonus`, `rank:{users:[{uid,fields}],room:{...}}`, `roomBonus:{roomId,hostUid,previousLevel,newLevel,diamondsAwarded,unlockedRewards,labels}`, and transactions on fresh/replay. Clients mirror these read-only. |
+| POST | `/api/gifts/send` | self. `{toUid, giftId?, giftName?, price, quantity?, currency?, hostUid?, roomId?, seatKey?, creditReceiver?, idempotencyKey?}`. In one Mongo transaction: sender coins debit, sender `wealthExp`/`wealthLevel`/`giftSent`; receiver `charmExp`/`charmLevel`/`giftReceived`/`hostScore`; receiver **coins** credit when `creditReceiver !== false` (**default true**; `gift_receive_coins` ledger row); optional host daily-bonus pool update (`hostUid`); sender/receiver/host **rank counters** (`wealth_*`, `charm_*`, `host_*`, `rising_*` today/week/month/all) + sender `giftSentToday/Week/Month`; room economy (`room_economy`): `giftCoins`, `giftCount`, room rank counters, `todayDiamonds` + weekly valid/seat diamonds (`seatKey`), and on level-up host **diamonds + roomRewards** (`room_level_reward` ledger row). Response has `wallet`, `receiver`, `hostBonus`, `rank:{users:[{uid,fields}],room:{...giftCoins,giftCount,grantedLevel,room_today/week/month/all,listeners,today_diamonds,weekly_stats:{valid_target_diamonds,seat_diamonds}}}`, `roomBonus:{...}`, and transactions on fresh/replay. Clients mirror these read-only. |
 | POST | `/api/rank/sync` | self. Lazily resets stale UTC day/week/month rank+`giftSent` period counters in Mongo and returns `{ok, uid, fields}` for the client's Firestore read-cache. |
+
+### Social / room presence / CP counters
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/social/follow` | self. `{targetUid, follow:true\|false}`; server arrays + counts for follower/following; idempotent; returns both user snapshots. |
+| POST | `/api/social/visit` | self. `{ownerUid, ownerName?}`; upserts `profile_visits` counter/record; returns `{id, visit}`. |
+| POST | `/api/chats/:chatId/unread` | self. `{action:'send', targetUid, muted?}` or `{action:'clear'}`; server counters in `chat_counters`; returns affected `unread_*` fields. |
+| POST | `/api/cp/water` | self. `{targetUid, bondId?}`; target `cpExp +50`, `cpLastWater`; optional `cp_bond_counters` cpExp/loveTreeWateredBy snapshot. |
+| POST | `/api/cp/bless` | self. `{targetUid, bondId?}`; target `cpBlessings +1`; optional bond blessingsCount snapshot. |
+| POST | `/api/rooms/:roomId/presence` | self. `{action:'join'\|'leave'}`; increments/decrements `room_economy.listeners` (clamped at 0), returns listeners. |
+| POST | `/api/rooms/:roomId/weekly-seat` | self. `{seatKey}`; resets that seat's weekly diamonds in Mongo, returns `weekly_stats`. |
 | POST | `/api/rewards/claim` | self. `{rewardType, idempotencyKey}`. Types: `daily_streak` (IST day safe, 100×day coins), `welcome_gift` (one-time 1500 coins + 3 starter items), `level_milestones` (all unclaimed milestones ≤ user level: backpack coins/diamonds, frame/entry/chatColor/title), `daily_bonus` (pending × `bonusRate`, default 0.02, min 100 pending). Replay-safe with idempotency keys. |
 | POST | `/api/vip/purchase` | legacy priced VIP payload retained for compatibility; current app uses `/api/wallet/topup` packages |
 
@@ -84,6 +95,7 @@ render.yaml                 Render web-service blueprint
 | GET | `/api/agencies`; POST `/api/admin/agencies`; PATCH `/api/admin/agencies/:agencyId` | agency catalogue |
 | POST | `/api/admin/users/import` | admin bulk upsert (used once for Firestore→Mongo migration) |
 | POST | `/api/admin/rooms/import` | admin bulk upsert of existing room gift/level/rank state into `room_economy` (used once for Firestore→Mongo migration) |
+| POST | `/api/admin/profile-visits/import`, `/api/admin/chat-counters/import`, `/api/admin/cp-bonds/import` | admin bulk imports of landed Firestore social state |
 | GET | `/api/admin/stats`, `/api/admin/users?q=`, `/api/admin/transactions?uid=` | admin overview |
 | GET/PUT | `/api/admin/settings/:key` | admin generic Mongo `app_config` settings (e.g. `main`, `level_tiers`, `level_rules`, `greedy` removed) |
 
@@ -97,7 +109,7 @@ After upload, send the returned `publicUrl` as `avatarUrl` in `/api/auth/sync`; 
 
 ## MongoDB collections
 
-`user` (singular: profile + embedded wallet/EXP/VIP/bonus/rank fields), `transactions` (append-only ledger), `store_items`, `agencies`, `levels`, `app_config` (settings `main`, `level_tiers`, `level_rules`, `room_levels`, …), `room_economy` (room `giftCoins`/level/rank counters).
+`user` (singular: profile + wallet/EXP/VIP/bonus/rank/social/CP counter fields), `transactions` (append-only ledger), `store_items`, `agencies`, `levels`, `app_config` (settings `main`, `level_tiers`, `level_rules`, `room_levels`, …), `room_economy` (room gift/level/rank/listener/weekly-seat counters), `profile_visits`, `chat_counters`, `cp_bond_counters`.
 
 Game collections from the removed feature (`game_tables`, `game_bets`, `game_results`, `game_stats`) are no longer created or exposed by the API; old documents are not used.
 
@@ -126,4 +138,5 @@ npm start                  # requires MONGO_URI for DB routes
 3. ✅ **Admin panel** — Render/Mongo admin page connected and deployed.
 4. ✅ **R2 media** — `romo-party-media` bucket + Render env configured; presign → upload → signed download verified live; public R2.dev enabled + `R2_PUBLIC_BASE_URL` set, public GET verified with a browser User-Agent.
 5. ✅ **Gift rank + room economy** — gift API atomically updates wealth/charm/host/rising + giftSent period counters, room gift/rank counters, room levels, host diamonds and `roomRewards`; Flutter mirrors server snapshots only (`room_screen`, `visitors_screen`, `rank_service`). Existing 22 rooms + 34 user counter snapshots imported; `/api/rank/sync` handles lazy reset. Firestore rules allow the read-cache fields.
-6. ⏳ **Remaining (non-wallet real-time social state)** — room chat/messages/seats/presence/listener counts, per-seat weekly diamond counters (`weekly_stats`, `today_diamonds`), follow/follower arrays & counts, visits, CP exp/blessings, and unread counters are still Firestore real-time/read-cache state. They are non-monetary; moving them needs a realtime room/social backend (WebSocket or polling) and is a separate phase.
+6. ✅ **Social counters + room presence/weekly seat stats** — follow/follower arrays+counts, profile visits, chat unread, CP exp/blessings (+bond counters), room listener presence and weekly seat diamonds are server-authoritative in Mongo; clients mirror snapshots. Existing 23 user social rows, 44 visits, 12 chat counters, 2 CP bonds and room listener/weekly stats imported.
+7. ⏳ **Remaining real-time room/chat state** — room chat/message documents, seats/room structural fields (titles/seats/moderation/settings), DM message content & chat stranger/membership flags, CP proposals/bonds relationship state, and Firestore-realtime presence reads still use Firestore (read/write cache) because UI listens in realtime. Moving these needs a realtime room/chat backend (WebSocket or polling) and is a separate phase.

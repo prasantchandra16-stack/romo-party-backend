@@ -1347,12 +1347,12 @@ app.post('/api/rooms/:roomId/presence', writeLimiter, requireAuth, async (req, r
     const roomId = String(req.params.roomId || '').trim();
     if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
     const action = String((req.body || {}).action || '');
-    if (action !== 'join' && action !== 'leave') return res.status(400).json({ ok: false, error: 'action must be join or leave' });
+    if (action !== 'join' && action !== 'leave' && action !== 'reset') return res.status(400).json({ ok: false, error: 'action must be join, leave or reset' });
     const out = await runTx(async (session) => {
       let room = await RoomState.findOne({ roomId }).session(session);
       if (!room) room = new RoomState({ roomId, hostUid: '', giftCoins: 0, giftCount: 0, grantedLevel: 1 });
       const cur = Math.max(0, Number(room.listeners) || 0);
-      room.listeners = action === 'join' ? cur + 1 : Math.max(0, cur - 1);
+      room.listeners = action === 'join' ? cur + 1 : action === 'leave' ? Math.max(0, cur - 1) : 0;
       room.updatedAt = new Date();
       await room.save({ session });
       return { roomId, action, listeners: room.listeners };
