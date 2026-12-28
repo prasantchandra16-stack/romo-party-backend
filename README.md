@@ -35,7 +35,7 @@ render.yaml                 Render web-service blueprint
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | only uploads | Cloudflare R2 credentials |
 | `R2_PUBLIC_BASE_URL` | optional | Public bucket/base URL used in returned `publicUrl` |
 
-**Current Render status:** Mongo + Firebase Auth are connected and live. **Cloudflare R2 is configured and live** (`romo-party-media` bucket in account `a7ce5f511818b9e937a2f5cc1c9e85e4`, Object Read & Write token restricted to that bucket). Presigned upload + signed download were verified end-to-end. `R2_PUBLIC_BASE_URL` is intentionally **not set** (private bucket; use `/api/media/signed-url` for reads). Add it only if you enable public R2.dev/custom-domain access for public assets.
+**Current Render status:** Mongo + Firebase Auth are connected and live. **Cloudflare R2 is configured and live** (`romo-party-media` bucket in account `a7ce5f511818b9e937a2f5cc1c9e85e4`, Object Read & Write token restricted to that bucket). Presigned upload + signed download were verified end-to-end. Public R2.dev access is **enabled** and Render has `R2_PUBLIC_BASE_URL=https://pub-20128d0516824e5fa4c6bf6d9640cd80.r2.dev`; presigned responses now include a public URL (the r2.dev host requires a browser-like User-Agent; rate-limited; use a custom domain for production CDN). Since the bucket is public, every uploaded kind (avatar/album/audio/svga) is readable by URL; do not put truly private audio there without switching to a separate private bucket.
 
 ## Authentication — important
 
@@ -67,7 +67,8 @@ render.yaml                 Render web-service blueprint
 | POST | `/api/wallet/recharge` | admin. `{uid, coins?, diamonds?, vCoins?, note?, idempotencyKey?}` atomic + ledger |
 | POST | `/api/wallet/topup` | self demo Coin Store top-up. `{currency:"coins"\|"diamonds", amount, idempotencyKey}`; validates package sizes, adds VIP exp/level/expiry/inventory, ledger `topup`, idempotent |
 | POST | `/api/wallet/active-exp` | self. `{task}`; server computes task EXP/limits (checkin, listening, speaking, chat, follow, freeBox/game, daily cap 200 IST). Rules in Mongo `app_config.level_rules`, overridable via `/api/admin/active-rules`. |
-| POST | `/api/gifts/send` | self. `{toUid, giftId?, giftName?, price, quantity?, currency?, hostUid?, creditReceiver?, idempotencyKey?}`. In one Mongo transaction: sender coins debit, sender `wealthExp`/`wealthLevel`/`giftSent`; receiver `charmExp`/`charmLevel`/`giftReceived`/`hostScore`; receiver **coins** credit when `creditReceiver !== false` (**default true**; `gift_receive_coins` ledger row); optional host daily-bonus pool update (`hostUid`) with `bonusPool`/`bonusPending`/`bonusPoolDate`. Response has sender `wallet`, `receiver` snapshot (incl. coins), `hostBonus`, and transactions on fresh/replay. |
+| POST | `/api/gifts/send` | self. `{toUid, giftId?, giftName?, price, quantity?, currency?, hostUid?, roomId?, creditReceiver?, idempotencyKey?}`. In one Mongo transaction: sender coins debit, sender `wealthExp`/`wealthLevel`/`giftSent`; receiver `charmExp`/`charmLevel`/`giftReceived`/`hostScore`; receiver **coins** credit when `creditReceiver !== false` (**default true**; `gift_receive_coins` ledger row); optional host daily-bonus pool update (`hostUid`) with `bonusPool`/`bonusPending`/`bonusPoolDate`; sender/receiver/host **rank counters** (`wealth_*`, `charm_*`, `host_*`, `rising_*` today/week/month/all) + sender `giftSentToday/Week/Month`; room economy (`room_economy`): `giftCoins`, `giftCount`, room rank counters, and on level-up host **diamonds + roomRewards** (`room_level_reward` ledger row). Response has `wallet`, `receiver`, `hostBonus`, `rank:{users:[{uid,fields}],room:{...}}`, `roomBonus:{roomId,hostUid,previousLevel,newLevel,diamondsAwarded,unlockedRewards,labels}`, and transactions on fresh/replay. Clients mirror these read-only. |
+| POST | `/api/rank/sync` | self. Lazily resets stale UTC day/week/month rank+`giftSent` period counters in Mongo and returns `{ok, uid, fields}` for the client's Firestore read-cache. |
 | POST | `/api/rewards/claim` | self. `{rewardType, idempotencyKey}`. Types: `daily_streak` (IST day safe, 100×day coins), `welcome_gift` (one-time 1500 coins + 3 starter items), `level_milestones` (all unclaimed milestones ≤ user level: backpack coins/diamonds, frame/entry/chatColor/title), `daily_bonus` (pending × `bonusRate`, default 0.02, min 100 pending). Replay-safe with idempotency keys. |
 | POST | `/api/vip/purchase` | legacy priced VIP payload retained for compatibility; current app uses `/api/wallet/topup` packages |
 
@@ -82,6 +83,7 @@ render.yaml                 Render web-service blueprint
 | POST | `/api/admin/store-items`; PATCH/DELETE `/api/admin/store-items/:itemId` | admin upsert/update/soft-deactivate |
 | GET | `/api/agencies`; POST `/api/admin/agencies`; PATCH `/api/admin/agencies/:agencyId` | agency catalogue |
 | POST | `/api/admin/users/import` | admin bulk upsert (used once for Firestore→Mongo migration) |
+| POST | `/api/admin/rooms/import` | admin bulk upsert of existing room gift/level/rank state into `room_economy` (used once for Firestore→Mongo migration) |
 | GET | `/api/admin/stats`, `/api/admin/users?q=`, `/api/admin/transactions?uid=` | admin overview |
 | GET/PUT | `/api/admin/settings/:key` | admin generic Mongo `app_config` settings (e.g. `main`, `level_tiers`, `level_rules`, `greedy` removed) |
 
@@ -95,7 +97,7 @@ After upload, send the returned `publicUrl` as `avatarUrl` in `/api/auth/sync`; 
 
 ## MongoDB collections
 
-`user` (singular: profile + embedded wallet/EXP/VIP/bonus fields), `transactions` (append-only ledger), `store_items`, `agencies`, `levels`, `app_config` (settings `main`, `level_tiers`, `level_rules`, …).
+`user` (singular: profile + embedded wallet/EXP/VIP/bonus/rank fields), `transactions` (append-only ledger), `store_items`, `agencies`, `levels`, `app_config` (settings `main`, `level_tiers`, `level_rules`, `room_levels`, …), `room_economy` (room `giftCoins`/level/rank counters).
 
 Game collections from the removed feature (`game_tables`, `game_bets`, `game_results`, `game_stats`) are no longer created or exposed by the API; old documents are not used.
 
@@ -122,5 +124,6 @@ npm start                  # requires MONGO_URI for DB routes
 1. ✅ **Backend** — Render/Mongo API live: Firebase ID token identity, atomic wallet/ledger, gifts, rewards, active-exp, store, levels, agencies, admin settings, R2 code.
 2. ✅ **Flutter** — primary wallet writes moved to API: auth sync, active-exp, gifts (+ host bonus + receiver coins), topup/VIP, daily streak, welcome gift, level milestones, daily bonus, store purchases, gifts; Firestore is read-cache/social state only. Game Center + room dice removed.
 3. ✅ **Admin panel** — Render/Mongo admin page connected and deployed.
-4. ✅ **R2 media** — `romo-party-media` bucket + Render env configured; presign → upload → signed download verified live (private bucket, 5-min signed URLs).
-5. ⏳ **Remaining** — (a) some Firestore-only social/room systems (room level host diamonds, gift rank counters, room state/chat) remain outside Mongo; (b) optional: enable public R2.dev/custom domain + set `R2_PUBLIC_BASE_URL` for public avatar CDN; (c) optional: tighten Firestore rules further once all legacy clients are updated.
+4. ✅ **R2 media** — `romo-party-media` bucket + Render env configured; presign → upload → signed download verified live; public R2.dev enabled + `R2_PUBLIC_BASE_URL` set, public GET verified with a browser User-Agent.
+5. ✅ **Gift rank + room economy** — gift API atomically updates wealth/charm/host/rising + giftSent period counters, room gift/rank counters, room levels, host diamonds and `roomRewards`; Flutter mirrors server snapshots only (`room_screen`, `visitors_screen`, `rank_service`). Existing 22 rooms + 34 user counter snapshots imported; `/api/rank/sync` handles lazy reset. Firestore rules allow the read-cache fields.
+6. ⏳ **Remaining (non-wallet real-time social state)** — room chat/messages/seats/presence/listener counts, per-seat weekly diamond counters (`weekly_stats`, `today_diamonds`), follow/follower arrays & counts, visits, CP exp/blessings, and unread counters are still Firestore real-time/read-cache state. They are non-monetary; moving them needs a realtime room/social backend (WebSocket or polling) and is a separate phase.
