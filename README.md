@@ -35,7 +35,7 @@ render.yaml                 Render web-service blueprint
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | only uploads | Cloudflare R2 credentials |
 | `R2_PUBLIC_BASE_URL` | optional | Public bucket/base URL used in returned `publicUrl` |
 
-**Current Render status:** Mongo + Firebase Auth are connected and live. **R2 vars are not set yet**, so `/api/media/presign-upload` and `/api/media/signed-url` return `503 R2 not configured` until the R2 credentials are added in Render → Environment.
+**Current Render status:** Mongo + Firebase Auth are connected and live. **Cloudflare R2 is configured and live** (`romo-party-media` bucket in account `a7ce5f511818b9e937a2f5cc1c9e85e4`, Object Read & Write token restricted to that bucket). Presigned upload + signed download were verified end-to-end. `R2_PUBLIC_BASE_URL` is intentionally **not set** (private bucket; use `/api/media/signed-url` for reads). Add it only if you enable public R2.dev/custom-domain access for public assets.
 
 ## Authentication — important
 
@@ -88,8 +88,8 @@ render.yaml                 Render web-service blueprint
 ### Media — Cloudflare R2
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/api/media/presign-upload` | auth. `{kind:"avatar\|album\|audio\|custom_svga", contentType, size?}` → presigned PUT; limits avatar/album 4MB, custom_svga 8MB, audio 20MB. **Returns 503 until R2 env vars are configured.** |
-| POST | `/api/media/signed-url` | auth (own key or admin). `{key}` → short-lived private URL. **503 until R2 env is configured.** |
+| POST | `/api/media/presign-upload` | auth. `{kind:"avatar\|album\|audio\|custom_svga", contentType, size?}` → presigned PUT (5 min) + `key`; limits avatar/album 4MB, custom_svga 8MB, audio 20MB. Live against R2. |
+| POST | `/api/media/signed-url` | auth (own key or admin). `{key}` → short-lived (5 min) signed GET URL for private objects. Live against R2. |
 
 After upload, send the returned `publicUrl` as `avatarUrl` in `/api/auth/sync`; store only URLs in Mongo.
 
@@ -122,4 +122,5 @@ npm start                  # requires MONGO_URI for DB routes
 1. ✅ **Backend** — Render/Mongo API live: Firebase ID token identity, atomic wallet/ledger, gifts, rewards, active-exp, store, levels, agencies, admin settings, R2 code.
 2. ✅ **Flutter** — primary wallet writes moved to API: auth sync, active-exp, gifts (+ host bonus + receiver coins), topup/VIP, daily streak, welcome gift, level milestones, daily bonus, store purchases, gifts; Firestore is read-cache/social state only. Game Center + room dice removed.
 3. ✅ **Admin panel** — Render/Mongo admin page connected and deployed.
-4. ⏳ **Remaining** — (a) add Cloudflare R2 credentials in Render env and verify presigned upload/signed URL; (b) some Firestore-only social/room systems (room level host diamonds, gift rank counters, room state/chat) remain outside Mongo; (c) optional: tighten Firestore rules further once all legacy clients are updated.
+4. ✅ **R2 media** — `romo-party-media` bucket + Render env configured; presign → upload → signed download verified live (private bucket, 5-min signed URLs).
+5. ⏳ **Remaining** — (a) some Firestore-only social/room systems (room level host diamonds, gift rank counters, room state/chat) remain outside Mongo; (b) optional: enable public R2.dev/custom domain + set `R2_PUBLIC_BASE_URL` for public avatar CDN; (c) optional: tighten Firestore rules further once all legacy clients are updated.
