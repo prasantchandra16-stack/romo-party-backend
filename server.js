@@ -1450,6 +1450,74 @@ app.post('/api/games/lucky-spin', writeLimiter, requireAuth, async (req, res) =>
 });
 
 // ---------------------------------------------------------------------------
+// SLOTS — CSPRNG reels + server evaluator (Olympus / 777 / Greedy Cat)
+// ---------------------------------------------------------------------------
+const SLOT_GAME_CONFIG = Object.freeze({
+  olympus: { weights: [2, 5, 7, 8, 8, 3], payouts: [80, 10, 7, 5, 4, 25], scatter: 5 },
+  '777': { weights: [2, 7, 9, 6, 5, 3], payouts: [100, 5, 4, 8, 12, 20], scatter: 5 },
+  greedy_cat: { weights: [3, 6, 8, 8, 7, 4], payouts: [50, 8, 5, 5, 6, 15], scatter: 5 },
+});
+const SLOT_BETS = Object.freeze([10, 50, 100, 500]);
+function slotWeightedIndex(weights) {
+  const total = weights.reduce((a, b) => a + b, 0);
+  let roll = crypto.randomInt(0, total);
+  for (let i = 0; i < weights.length; i++) { roll -= weights[i]; if (roll < 0) return i; }
+  return weights.length - 1;
+}
+function slotEvaluate(game, grid, bet) {
+  const cfg = SLOT_GAME_CONFIG[game];
+  let total = 0;
+  for (let row = 0; row < 3; row++) {
+    if (grid[0][row] === grid[1][row] && grid[1][row] === grid[2][row]) total += bet * cfg.payouts[grid[0][row]];
+  }
+  if (grid[0][0] === grid[1][1] && grid[1][1] === grid[2][2]) total += bet * cfg.payouts[grid[0][0]];
+  if (grid[0][2] === grid[1][1] && grid[1][1] === grid[2][0]) total += bet * cfg.payouts[grid[0][2]];
+  let scatters = 0;
+  for (const col of grid) for (const sym of col) if (sym === cfg.scatter) scatters++;
+  if (scatters >= 3) total += bet * 3;
+  return total;
+}
+app.post('/api/games/slots', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const uid = req.user.uid;
+    const game = String(b.game || '');
+    const bet = Number(b.bet);
+    const idem = String(b.idempotencyKey || '').trim();
+    if (!Object.prototype.hasOwnProperty.call(SLOT_GAME_CONFIG, game)) return res.status(400).json({ ok: false, error: 'game must be olympus|777|greedy_cat' });
+    if (!SLOT_BETS.includes(bet)) return res.status(400).json({ ok: false, error: 'bet must be 10, 50, 100 or 500' });
+    if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
+    const idemKey = `${idem}:slots`;
+    const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+    if (prev) {
+      const u = await User.findOne({ uid }).lean();
+      return res.json({ ok: true, replayed: true, game: prev.meta && prev.meta.game, bet: prev.meta && prev.meta.bet, payout: prev.meta && prev.meta.payout, grid: prev.meta && prev.meta.grid, wallet: rewardWallet(u), transaction: prev });
+    }
+    const cfg = SLOT_GAME_CONFIG[game];
+    const out = await runTx(async (session) => {
+      const u = await User.findOne({ uid }).session(session);
+      if (!u) throw httpError(404, 'user not found');
+      const oldCoins = Number(u.coins) || 0;
+      if (oldCoins < bet) throw httpError(400, 'insufficient coins');
+      const grid = Array.from({ length: 3 }, () => Array.from({ length: 3 }, () => slotWeightedIndex(cfg.weights)));
+      const payout = slotEvaluate(game, grid, bet);
+      u.coins = oldCoins - bet + payout;
+      u.set({ updatedAt: new Date() });
+      await u.save({ session });
+      const [tx] = await Transaction.create(
+        [{ uid, type: 'slots_spin', currency: 'coins', amount: payout - bet, balanceAfter: u.coins, idempotencyKey: idemKey, meta: { game, bet, payout, grid } }],
+        { session, ordered: true }
+      );
+      return { game, bet, payout, grid, wallet: rewardWallet(u), transaction: tx };
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // STORE ITEMS (server-side catalogue — price/currency server hi decide karta hai)
 // ---------------------------------------------------------------------------
 const STORE_ITEM_FIELDS = ['type', 'name', 'description', 'price', 'currency', 'days', 'assetUrl', 'active', 'sort', 'meta'];
