@@ -225,12 +225,33 @@ const settingSchema = new mongoose.Schema(
   { collection: 'app_config', minimize: false }
 );
 
+const roomStateSchema = new mongoose.Schema(
+  {
+    roomId: { type: String, required: true, unique: true, index: true },
+    hostUid: { type: String, default: '', index: true },
+    giftCoins: { type: Number, default: 0 },
+    giftCount: { type: Number, default: 0 },
+    grantedLevel: { type: Number, default: 1 },
+    room_today: { type: Number, default: 0 },
+    room_week: { type: Number, default: 0 },
+    room_month: { type: Number, default: 0 },
+    room_all: { type: Number, default: 0 },
+    roomGiftDayKey: { type: String, default: '' },
+    roomGiftWeekKey: { type: String, default: '' },
+    roomGiftMonthKey: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'room_economy', strict: false, minimize: false }
+);
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
 const StoreItem = mongoose.models.StoreItem || mongoose.model('StoreItem', storeItemSchema);
 const Agency = mongoose.models.Agency || mongoose.model('Agency', agencySchema);
 const LevelConfig = mongoose.models.LevelConfig || mongoose.model('LevelConfig', levelConfigSchema);
 const Setting = mongoose.models.Setting || mongoose.model('Setting', settingSchema);
+const RoomState = mongoose.models.RoomState || mongoose.model('RoomState', roomStateSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -797,6 +818,240 @@ function applyHostBonus(host, total, today) {
   return { uid: host.uid, bonusPool: nextPool, bonusPending: nextPending, bonusPoolDate: today };
 }
 
+// ---------------------------------------------------------------------------
+// Gift rank counters + room economy/rewards (server-authoritative)
+// ---------------------------------------------------------------------------
+const RANK_CATS = ['wealth', 'charm', 'host', 'rising'];
+const RANK_PERIODS = ['today', 'week', 'month', 'all'];
+const ROOM_DEFAULT_LEVELS = [1, 5, 6, 11, 21, 31, 41, 50];
+const ROOM_DEFAULT_EXP = { 1: 0, 5: 1000, 6: 2000, 11: 6000, 21: 15000, 31: 30000, 41: 60000, 50: 120000 };
+const ROOM_REWARD_LABELS = { avatar: 'avatar frame', chat: 'chat frame', theme: 'room theme', entry: 'enter effect', profile: 'profile card', diamond: 'diamonds' };
+let roomLevelConfigCache = { at: 0, value: null };
+
+function utcDayKey(d = new Date()) {
+  return d.toISOString().slice(0, 10);
+}
+function utcMonthKey(d = new Date()) {
+  return d.toISOString().slice(0, 7);
+}
+function utcWeekKey(d = new Date()) {
+  // Matches Flutter RankService.weekKey(): UTC ISO-week-like year-Www (week 1 starts Jan 1).
+  const x = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const first = new Date(Date.UTC(x.getUTCFullYear(), 0, 1));
+  const days = Math.floor((x.getTime() - first.getTime()) / 86400000);
+  const wd = first.getUTCDay() === 0 ? 7 : first.getUTCDay();
+  const week = Math.floor((days + wd - 1) / 7) + 1;
+  return `${x.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
+}
+function roomRewardLabel(icon) {
+  return ROOM_REWARD_LABELS[icon] || icon;
+}
+function parseRoomLevelConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const expIn = src.exp || src.roomLevelExp || {};
+  const diaIn = src.diamonds || src.roomLevelDiamonds || {};
+  const privIn = src.privs || src.roomLevelPrivs || {};
+  const exp = { ...ROOM_DEFAULT_EXP };
+  const levels = new Set(ROOM_DEFAULT_LEVELS);
+  for (const [k, v] of Object.entries(expIn)) {
+    const lv = parseInt(k, 10);
+    if (Number.isFinite(lv) && lv > 0) {
+      exp[lv] = Number(v) || 0;
+      levels.add(lv);
+    }
+  }
+  const diamonds = {};
+  for (const [k, v] of Object.entries(diaIn)) {
+    const lv = parseInt(k, 10);
+    if (Number.isFinite(lv) && lv > 0) diamonds[lv] = Number(v) || 0;
+  }
+  const privs = {};
+  for (const [k, v] of Object.entries(privIn)) {
+    const lv = parseInt(k, 10);
+    if (!Number.isFinite(lv) || !Array.isArray(v)) continue;
+    const icons = [];
+    for (const e of v) {
+      if (typeof e === 'string' && e) icons.push(e);
+      else if (e && typeof e === 'object' && e.icon) icons.push(String(e.icon));
+    }
+    if (icons.length) privs[lv] = icons;
+  }
+  return { exp, diamonds, privs, levels: Array.from(levels).sort((a, b) => a - b) };
+}
+async function getRoomLevelConfig() {
+  if (roomLevelConfigCache.value && Date.now() - roomLevelConfigCache.at < 30000) return roomLevelConfigCache.value;
+  let raw = {};
+  try {
+    const doc = await Setting.findOne({ key: 'room_levels' }).lean();
+    if (doc && doc.value && typeof doc.value === 'object') raw = doc.value;
+  } catch (_) {}
+  const cfg = parseRoomLevelConfig(raw);
+  roomLevelConfigCache = { at: Date.now(), value: cfg };
+  return cfg;
+}
+function roomLevelFor(coins, cfg) {
+  let lv = 1;
+  for (const l of cfg.levels) {
+    if (coins >= (Number(cfg.exp[l]) || 0)) lv = l;
+  }
+  return lv;
+}
+function previewUserFields(u, includeGiftSent = false) {
+  const o = u && typeof u.toObject === 'function' ? u.toObject() : (u || {});
+  const fields = {};
+  for (const c of RANK_CATS) for (const p of RANK_PERIODS) fields[`${c}_${p}`] = Number(o[`${c}_${p}`]) || 0;
+  fields.rankDayKey = String(o.rankDayKey || '');
+  fields.rankWeekKey = String(o.rankWeekKey || '');
+  fields.rankMonthKey = String(o.rankMonthKey || '');
+  if (includeGiftSent) {
+    fields.giftSent = Number(o.giftSent) || 0;
+    for (const p of ['Today', 'Week', 'Month']) {
+      fields[`giftSent${p}`] = Number(o[`giftSent${p}`]) || 0;
+      fields[`giftSent${p}Key`] = String(o[`giftSent${p}Key`] || '');
+    }
+  }
+  return fields;
+}
+// Applies lazy period resets + increments and returns the complete server snapshot.
+function applyUserCounters(u, opts = {}) {
+  const { rankCats = [], amount = 0, giftSentAdd = 0, includeGiftSent = false, now = new Date() } = opts;
+  const o = typeof u.toObject === 'function' ? u.toObject() : (u || {});
+  const day = utcDayKey(now);
+  const week = utcWeekKey(now);
+  const month = utcMonthKey(now);
+  const dayFresh = String(o.rankDayKey || '') !== day;
+  const weekFresh = String(o.rankWeekKey || '') !== week;
+  const monthFresh = String(o.rankMonthKey || '') !== month;
+  const fields = {};
+  for (const c of RANK_CATS) {
+    for (const p of RANK_PERIODS) {
+      let val = Number(o[`${c}_${p}`]) || 0;
+      if (p === 'today' && dayFresh) val = 0;
+      if (p === 'week' && weekFresh) val = 0;
+      if (p === 'month' && monthFresh) val = 0;
+      if (rankCats.includes(c)) val += amount;
+      fields[`${c}_${p}`] = val;
+    }
+  }
+  fields.rankDayKey = day;
+  fields.rankWeekKey = week;
+  fields.rankMonthKey = month;
+  if (includeGiftSent || giftSentAdd > 0) {
+    let gToday = String(o.giftSentTodayKey || '') === day ? Number(o.giftSentToday) || 0 : 0;
+    let gWeek = String(o.giftSentWeekKey || '') === week ? Number(o.giftSentWeek) || 0 : 0;
+    let gMonth = String(o.giftSentMonthKey || '') === month ? Number(o.giftSentMonth) || 0 : 0;
+    gToday += giftSentAdd;
+    gWeek += giftSentAdd;
+    gMonth += giftSentAdd;
+    fields.giftSent = (Number(o.giftSent) || 0) + giftSentAdd;
+    fields.giftSentToday = gToday;
+    fields.giftSentTodayKey = day;
+    fields.giftSentWeek = gWeek;
+    fields.giftSentWeekKey = week;
+    fields.giftSentMonth = gMonth;
+    fields.giftSentMonthKey = month;
+  }
+  u.set(fields);
+  return fields;
+}
+function roomStateMirror(room) {
+  const o = room && typeof room.toObject === 'function' ? room.toObject() : (room || {});
+  return {
+    roomId: String(o.roomId || ''),
+    hostUid: String(o.hostUid || ''),
+    giftCoins: Number(o.giftCoins) || 0,
+    giftCount: Number(o.giftCount) || 0,
+    grantedLevel: Number(o.grantedLevel) || 1,
+    room_today: Number(o.room_today) || 0,
+    room_week: Number(o.room_week) || 0,
+    room_month: Number(o.room_month) || 0,
+    room_all: Number(o.room_all) || 0,
+    roomGiftDayKey: String(o.roomGiftDayKey || ''),
+    roomGiftWeekKey: String(o.roomGiftWeekKey || ''),
+    roomGiftMonthKey: String(o.roomGiftMonthKey || ''),
+  };
+}
+function buildGiftRank({ sender, receiver, hostUser, fromUid, toUid, hostUid, room }) {
+  const users = [];
+  if (sender) users.push({ uid: fromUid, fields: previewUserFields(sender, true) });
+  if (receiver) users.push({ uid: toUid, fields: previewUserFields(receiver, false) });
+  if (hostUid && hostUid !== fromUid && hostUid !== toUid && hostUser) {
+    users.push({ uid: hostUid, fields: previewUserFields(hostUser, false) });
+  }
+  return { users, room: room ? roomStateMirror(room) : null };
+}
+// Updates RoomState and (on a level-up) awards the room owner. Returns roomBonus metadata.
+function applyRoomGift(room, { hostUser, hostUid, total, quantity, now, cfg }) {
+  const o = typeof room.toObject === 'function' ? room.toObject() : (room || {});
+  const day = utcDayKey(now);
+  const week = utcWeekKey(now);
+  const month = utcMonthKey(now);
+  const dayFresh = String(o.roomGiftDayKey || '') !== day;
+  const weekFresh = String(o.roomGiftWeekKey || '') !== week;
+  const monthFresh = String(o.roomGiftMonthKey || '') !== month;
+  const fields = {
+    hostUid: hostUid || String(o.hostUid || ''),
+    giftCoins: (Number(o.giftCoins) || 0) + total,
+    giftCount: (Number(o.giftCount) || 0) + quantity,
+    room_today: (dayFresh ? 0 : Number(o.room_today) || 0) + total,
+    room_week: (weekFresh ? 0 : Number(o.room_week) || 0) + total,
+    room_month: (monthFresh ? 0 : Number(o.room_month) || 0) + total,
+    room_all: (Number(o.room_all) || 0) + total,
+    roomGiftDayKey: day,
+    roomGiftWeekKey: week,
+    roomGiftMonthKey: month,
+    updatedAt: now,
+  };
+  const oldGranted = Number(o.grantedLevel) || 1;
+  let grantedLevel = oldGranted;
+  let bonus = null;
+  if (hostUser) {
+    const newLevel = roomLevelFor(fields.giftCoins, cfg);
+    if (newLevel > oldGranted) {
+      const crossed = cfg.levels.filter((l) => l > oldGranted && l <= newLevel);
+      let diamonds = 0;
+      const unlockKeys = [];
+      const labels = [];
+      for (const l of crossed) {
+        const d = Number(cfg.diamonds[l]) || 0;
+        if (d > 0) {
+          diamonds += d;
+          labels.push(`${d}💎`);
+        }
+        for (const icon of (cfg.privs[l] || [])) {
+          if (icon === 'admin' || icon === 'users' || icon === 'diamond') continue;
+          const key = `lv${l}_${icon}`;
+          if (!unlockKeys.includes(key)) {
+            unlockKeys.push(key);
+            labels.push(roomRewardLabel(icon));
+          }
+        }
+      }
+      grantedLevel = newLevel;
+      if (diamonds > 0) hostUser.diamonds = (Number(hostUser.diamonds) || 0) + diamonds;
+      if (unlockKeys.length) {
+        const prev = Array.isArray(hostUser.roomRewards) ? hostUser.roomRewards.map(String) : [];
+        hostUser.set({ roomRewards: Array.from(new Set([...prev, ...unlockKeys])) });
+      }
+      if (diamonds > 0 || unlockKeys.length) hostUser.updatedAt = now;
+      bonus = {
+        roomId: String(o.roomId || room.roomId || ''),
+        hostUid: hostUid || '',
+        previousLevel: oldGranted,
+        newLevel,
+        grantedLevel,
+        giftCoins: fields.giftCoins,
+        diamondsAwarded: diamonds,
+        unlockedRewards: unlockKeys,
+        labels,
+      };
+    }
+  }
+  fields.grantedLevel = grantedLevel;
+  room.set(fields);
+  return bonus;
+}
+
 app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
@@ -807,6 +1062,8 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     const price = Number(b.price);
     const quantity = b.quantity === undefined ? 1 : Number(b.quantity);
     const idem = String(b.idempotencyKey || '').trim();
+    const hostUid = String(b.hostUid || '').trim();
+    const roomId = String(b.roomId || '').trim();
 
     if (!toUid) return res.status(400).json({ ok: false, error: 'toUid is required' });
     if (fromUid === toUid) return res.status(400).json({ ok: false, error: 'cannot gift yourself' });
@@ -815,34 +1072,39 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 999) return res.status(400).json({ ok: false, error: 'quantity must be 1..999' });
     const total = price * quantity;
     if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ ok: false, error: 'invalid total' });
-    const hostUid = String(b.hostUid || '').trim();
+    if (roomId && (roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId))) return res.status(400).json({ ok: false, error: 'invalid roomId' });
     // Room gifts credit the receiver's coins (legacy room watcher did this
     // client-side). New clients can opt out with creditReceiver:false.
     const creditReceiver = b.creditReceiver !== false;
 
+    const duplicateResponse = async (prev) => {
+      const sender = await User.findOne({ uid: fromUid }).lean();
+      const receiver = await User.findOne({ uid: toUid }).lean();
+      let hostUser = null;
+      if (hostUid) hostUser = hostUid === toUid ? receiver : hostUid === fromUid ? sender : await User.findOne({ uid: hostUid }).lean();
+      const hostBonus = hostUid ? hostBonusSnapshot(hostUid, hostUser) : null;
+      const room = roomId ? await RoomState.findOne({ roomId }).lean() : null;
+      const rank = buildGiftRank({ sender, receiver, hostUser, fromUid, toUid, hostUid, room });
+      return res.json({
+        ok: true,
+        duplicate: true,
+        transaction: prev,
+        wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
+        receiver: receiver ? { coins: receiver.coins || 0, charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
+        hostBonus,
+        rank,
+        roomBonus: null,
+      });
+    };
+
     if (idem) {
       const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
-      if (prev) {
-        const sender = await User.findOne({ uid: fromUid }).lean();
-        const receiver = await User.findOne({ uid: toUid }).lean();
-        let hostBonus = null;
-        if (hostUid) {
-          const h = hostUid === toUid ? receiver : hostUid === fromUid ? sender : await User.findOne({ uid: hostUid }).lean();
-          hostBonus = hostBonusSnapshot(hostUid, h);
-        }
-        return res.json({
-          ok: true,
-          duplicate: true,
-          transaction: prev,
-          wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
-          receiver: receiver ? { coins: receiver.coins || 0, charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
-          hostBonus,
-        });
-      }
+      if (prev) return duplicateResponse(prev);
     }
 
     const wealthThresholds = await loadThresholds('wealth');
     const charmThresholds = await loadThresholds('charm');
+    const roomCfg = await getRoomLevelConfig();
     let out;
     try {
       out = await runTx(async (session) => {
@@ -851,12 +1113,11 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
         if (!sender || !receiver) throw httpError(404, 'sender or receiver not found');
         if ((sender[currency] || 0) < total) throw httpError(400, 'insufficient ' + currency);
 
+        const now = new Date();
         sender[currency] = (sender[currency] || 0) - total;
         const newWealthExp = (Number(sender.wealthExp) || 0) + total;
         sender.wealthExp = newWealthExp;
         sender.wealthLevel = levelFromExp(newWealthExp, wealthThresholds);
-        sender.giftSent = (Number(sender.giftSent) || 0) + total;
-        await sender.save({ session });
 
         const newCharmExp = (Number(receiver.charmExp) || 0) + total;
         receiver.charmExp = newCharmExp;
@@ -866,47 +1127,84 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
         const newReceiverCoins = (Number(receiver.coins) || 0) + (creditReceiver ? total : 0);
         if (creditReceiver) {
           receiver.coins = newReceiverCoins;
-          receiver.updatedAt = new Date();
+          receiver.updatedAt = now;
         }
-        await receiver.save({ session });
+
+        // Room owner (may be sender, receiver, or a third user).
+        let hostUser = null;
+        if (hostUid) {
+          if (hostUid === toUid) hostUser = receiver;
+          else if (hostUid === fromUid) hostUser = sender;
+          else hostUser = await User.findOne({ uid: hostUid }).session(session);
+        }
+
+        // Server-authoritative gift rank counters + giftSent period counters.
+        const rankUsers = [];
+        rankUsers.push({
+          uid: fromUid,
+          fields: applyUserCounters(sender, { rankCats: ['wealth'], amount: total, giftSentAdd: total, includeGiftSent: true, now }),
+        });
+        const receiverCats = receiver.isHost ? ['charm', 'host', 'rising'] : ['charm'];
+        rankUsers.push({
+          uid: toUid,
+          fields: applyUserCounters(receiver, { rankCats: receiverCats, amount: total, now }),
+        });
+        if (hostUid && hostUid !== fromUid && hostUid !== toUid && hostUser) {
+          rankUsers.push({
+            uid: hostUid,
+            fields: applyUserCounters(hostUser, { rankCats: ['host', 'rising'], amount: total, now }),
+          });
+        }
 
         let hostBonus = null;
-        if (hostUid) {
-          let host = null;
-          if (hostUid === toUid) host = receiver;
-          else if (hostUid === fromUid) host = sender;
-          else host = await User.findOne({ uid: hostUid }).session(session);
-          if (host) {
-            hostBonus = applyHostBonus(host, total, istDayKey(new Date()));
-            await host.save({ session });
+        if (hostUser) hostBonus = applyHostBonus(hostUser, total, istDayKey(now));
+
+        // Room economy + owner level rewards.
+        let rankRoom = null;
+        let roomBonus = null;
+        if (roomId) {
+          let room = await RoomState.findOne({ roomId }).session(session);
+          if (!room) {
+            room = new RoomState({
+              roomId, hostUid: hostUid || '', giftCoins: 0, giftCount: 0, grantedLevel: 1,
+              room_today: 0, room_week: 0, room_month: 0, room_all: 0,
+              roomGiftDayKey: '', roomGiftWeekKey: '', roomGiftMonthKey: '',
+            });
           }
+          roomBonus = applyRoomGift(room, { hostUser, hostUid, total, quantity, now, cfg: roomCfg });
+          rankRoom = roomStateMirror(room);
+          await room.save({ session });
         }
 
+        await sender.save({ session });
+        if (receiver !== sender) await receiver.save({ session });
+        if (hostUser && hostUser !== sender && hostUser !== receiver) await hostUser.save({ session });
+
         const txRows = [
-            {
-              uid: fromUid,
-              type: 'gift_send',
-              currency,
-              amount: -total,
-              balanceAfter: sender[currency],
-              counterpartyUid: toUid,
-              giftId: String(b.giftId || ''),
-              giftName: String(b.giftName || ''),
-              idempotencyKey: idem ? `${idem}:send` : undefined,
-              meta: { quantity, price, wealthExp: newWealthExp, wealthLevel: sender.wealthLevel },
-            },
-            {
-              uid: toUid,
-              type: 'gift_receive',
-              currency: 'charmExp',
-              amount: total,
-              balanceAfter: newCharmExp,
-              counterpartyUid: fromUid,
-              giftId: String(b.giftId || ''),
-              giftName: String(b.giftName || ''),
-              idempotencyKey: idem ? `${idem}:receive` : undefined,
-              meta: { quantity, price, charmExp: newCharmExp, charmLevel: receiver.charmLevel, receiverCurrency: currency },
-            },
+          {
+            uid: fromUid,
+            type: 'gift_send',
+            currency,
+            amount: -total,
+            balanceAfter: sender[currency],
+            counterpartyUid: toUid,
+            giftId: String(b.giftId || ''),
+            giftName: String(b.giftName || ''),
+            idempotencyKey: idem ? `${idem}:send` : undefined,
+            meta: { quantity, price, wealthExp: newWealthExp, wealthLevel: sender.wealthLevel },
+          },
+          {
+            uid: toUid,
+            type: 'gift_receive',
+            currency: 'charmExp',
+            amount: total,
+            balanceAfter: newCharmExp,
+            counterpartyUid: fromUid,
+            giftId: String(b.giftId || ''),
+            giftName: String(b.giftName || ''),
+            idempotencyKey: idem ? `${idem}:receive` : undefined,
+            meta: { quantity, price, charmExp: newCharmExp, charmLevel: receiver.charmLevel, receiverCurrency: currency },
+          },
         ];
         if (creditReceiver) {
           txRows.push({
@@ -922,7 +1220,26 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
             meta: { quantity, price, giftCurrency: currency, source: 'gift' },
           });
         }
-        const [txSend, txRecv, txRecvCoins] = await Transaction.create(txRows, { session, ordered: true });
+        if (roomBonus && roomBonus.diamondsAwarded > 0 && hostUser) {
+          txRows.push({
+            uid: hostUid,
+            type: 'room_level_reward',
+            currency: 'diamonds',
+            amount: roomBonus.diamondsAwarded,
+            balanceAfter: hostUser.diamonds || 0,
+            counterpartyUid: fromUid,
+            idempotencyKey: `room_level:${roomId}:${roomBonus.newLevel}:${hostUid}`,
+            meta: {
+              roomId, fromLevel: roomBonus.previousLevel, toLevel: roomBonus.newLevel,
+              giftCoins: roomBonus.giftCoins, rewards: roomBonus.unlockedRewards,
+            },
+          });
+        }
+        const createdTx = await Transaction.create(txRows, { session, ordered: true });
+        const txSend = createdTx.find((t) => t.type === 'gift_send') || null;
+        const txRecv = createdTx.find((t) => t.type === 'gift_receive') || null;
+        const txRecvCoins = createdTx.find((t) => t.type === 'gift_receive_coins') || null;
+        const txRoomReward = createdTx.find((t) => t.type === 'room_level_reward') || null;
         return {
           fromUid,
           toUid,
@@ -932,35 +1249,39 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
           currency,
           transaction: txSend,
           receiverTransaction: txRecv,
-          receiverCoinsTransaction: txRecvCoins || null,
+          receiverCoinsTransaction: txRecvCoins,
+          roomRewardTransaction: txRoomReward,
           creditReceiver,
           wallet: { [currency]: sender[currency], wealthExp: newWealthExp, wealthLevel: sender.wealthLevel, giftSent: sender.giftSent },
           receiver: { coins: newReceiverCoins, charmExp: newCharmExp, charmLevel: receiver.charmLevel, giftReceived: receiver.giftReceived, hostScore: receiver.hostScore },
           hostBonus,
+          rank: { users: rankUsers, room: rankRoom },
+          roomBonus,
         };
       });
     } catch (e) {
       if (e && e.code === 11000 && idem) {
         const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
-        const sender = await User.findOne({ uid: fromUid }).lean();
-        const receiver = await User.findOne({ uid: toUid }).lean();
-        let hostBonus = null;
-        if (hostUid) {
-          const h = hostUid === toUid ? receiver : hostUid === fromUid ? sender : await User.findOne({ uid: hostUid }).lean();
-          hostBonus = hostBonusSnapshot(hostUid, h);
-        }
-        return res.json({
-          ok: true,
-          duplicate: true,
-          transaction: prev,
-          wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
-          receiver: receiver ? { coins: receiver.coins || 0, charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
-          hostBonus,
-        });
+        if (prev) return duplicateResponse(prev);
       }
       throw e;
     }
     res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// Lazy-reset/refresh the signed-in user's rank + gift-lock counters from Mongo.
+// Client mirrors the returned fields into Firestore (read-cache only).
+app.post('/api/rank/sync', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const u = await User.findOne({ uid: req.user.uid });
+    if (!u) return res.status(404).json({ ok: false, error: 'user not found' });
+    const fields = applyUserCounters(u, { rankCats: [], amount: 0, includeGiftSent: true, now: new Date() });
+    await u.save();
+    res.json({ ok: true, uid: req.user.uid, fields });
   } catch (err) {
     respondError(res, err);
   }
@@ -1741,6 +2062,39 @@ app.post('/api/admin/users/import', requireAdmin, async (req, res) => {
       await User.findOneAndUpdate(
         { uid },
         { $set: set, $setOnInsert: { uid, createdAt: new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/rooms/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const body = req.body || {};
+    const rows = Array.isArray(body.rooms) ? body.rooms : body.room ? [body.room] : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'rooms[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 rooms per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const roomId = String(raw.roomId || raw.id || '').trim();
+      if (!roomId) continue;
+      const set = { ...raw };
+      delete set._id; delete set.id; delete set.roomId; delete set.__v; delete set.createdAt;
+      if (raw.hostId !== undefined && set.hostUid === undefined) set.hostUid = String(raw.hostId || '');
+      delete set.hostId;
+      for (const k of ['giftCoins', 'giftCount', 'grantedLevel', 'room_today', 'room_week', 'room_month', 'room_all']) {
+        if (set[k] !== undefined) set[k] = Number(set[k]) || 0;
+      }
+      set.updatedAt = new Date();
+      await RoomState.findOneAndUpdate(
+        { roomId },
+        { $set: set, $setOnInsert: { roomId, createdAt: new Date() } },
         { upsert: true, setDefaultsOnInsert: true, runValidators: false }
       );
       updated++;
