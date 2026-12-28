@@ -1591,7 +1591,7 @@ app.post('/api/games/slots', writeLimiter, requireAuth, async (req, res) => {
 // ---------------------------------------------------------------------------
 const ROOM_GAME_MODES = ['wheel', 'greedy_cat'];
 const ROOM_GAME_BETTING_MS = 15000;
-const ROOM_GAME_RESULT_MS = 5000;
+const ROOM_GAME_RESULT_MS = 10000;
 const ROOM_GAME_DEFAULT_CHIPS = [100, 500, 1000, 5000, 10000];
 const GREEDY_FOOD_NAMES = ['Veggies', 'Fish', 'Shrimp', 'Goat', 'Chicken', 'Fruit', 'Soup', 'Meat'];
 const GREEDY_FOOD_EMOJIS = ['🥬', '🐟', '🦐', '🐐', '🍗', '🍓', '🍲', '🥩'];
