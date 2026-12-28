@@ -239,10 +239,45 @@ const roomStateSchema = new mongoose.Schema(
     roomGiftDayKey: { type: String, default: '' },
     roomGiftWeekKey: { type: String, default: '' },
     roomGiftMonthKey: { type: String, default: '' },
+    listeners: { type: Number, default: 0 },
+    todayDiamonds: { type: Number, default: 0 },
+    weeklyValidTargetDiamonds: { type: Number, default: 0 },
+    weeklySeatDiamonds: { type: mongoose.Schema.Types.Mixed, default: {} },
     createdAt: { type: Date, default: Date.now },
     updatedAt: { type: Date, default: Date.now },
   },
   { collection: 'room_economy', strict: false, minimize: false }
+);
+
+const profileVisitSchema = new mongoose.Schema(
+  {
+    visitKey: { type: String, required: true, unique: true, index: true },
+    ownerUid: { type: String, required: true, index: true },
+    ownerName: { type: String, default: '' },
+    visitorUid: { type: String, required: true, index: true },
+    visitorName: { type: String, default: '' },
+    visits: { type: Number, default: 0 },
+    at: { type: Date, default: Date.now },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'profile_visits', strict: false, minimize: false }
+);
+const chatCounterSchema = new mongoose.Schema(
+  {
+    chatId: { type: String, required: true, unique: true, index: true },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'chat_counters', strict: false, minimize: false }
+);
+const cpBondCounterSchema = new mongoose.Schema(
+  {
+    bondId: { type: String, required: true, unique: true, index: true },
+    cpExp: { type: Number, default: 0 },
+    blessingsCount: { type: Number, default: 0 },
+    loveTreeWateredBy: { type: mongoose.Schema.Types.Mixed, default: {} },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'cp_bond_counters', strict: false, minimize: false }
 );
 
 const User = mongoose.models.User || mongoose.model('User', userSchema);
@@ -252,6 +287,9 @@ const Agency = mongoose.models.Agency || mongoose.model('Agency', agencySchema);
 const LevelConfig = mongoose.models.LevelConfig || mongoose.model('LevelConfig', levelConfigSchema);
 const Setting = mongoose.models.Setting || mongoose.model('Setting', settingSchema);
 const RoomState = mongoose.models.RoomState || mongoose.model('RoomState', roomStateSchema);
+const ProfileVisit = mongoose.models.ProfileVisit || mongoose.model('ProfileVisit', profileVisitSchema);
+const ChatCounter = mongoose.models.ChatCounter || mongoose.model('ChatCounter', chatCounterSchema);
+const CpBondCounter = mongoose.models.CpBondCounter || mongoose.model('CpBondCounter', cpBondCounterSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -969,6 +1007,12 @@ function roomStateMirror(room) {
     roomGiftDayKey: String(o.roomGiftDayKey || ''),
     roomGiftWeekKey: String(o.roomGiftWeekKey || ''),
     roomGiftMonthKey: String(o.roomGiftMonthKey || ''),
+    listeners: Number(o.listeners) || 0,
+    today_diamonds: Number(o.todayDiamonds) || 0,
+    weekly_stats: {
+      valid_target_diamonds: Number(o.weeklyValidTargetDiamonds) || 0,
+      seat_diamonds: (o.weeklySeatDiamonds && typeof o.weeklySeatDiamonds === 'object') ? { ...o.weeklySeatDiamonds } : {},
+    },
   };
 }
 function buildGiftRank({ sender, receiver, hostUser, fromUid, toUid, hostUid, room }) {
@@ -981,7 +1025,7 @@ function buildGiftRank({ sender, receiver, hostUser, fromUid, toUid, hostUid, ro
   return { users, room: room ? roomStateMirror(room) : null };
 }
 // Updates RoomState and (on a level-up) awards the room owner. Returns roomBonus metadata.
-function applyRoomGift(room, { hostUser, hostUid, total, quantity, now, cfg }) {
+function applyRoomGift(room, { hostUser, hostUid, total, quantity, now, cfg, seatKey = '' }) {
   const o = typeof room.toObject === 'function' ? room.toObject() : (room || {});
   const day = utcDayKey(now);
   const week = utcWeekKey(now);
@@ -1000,8 +1044,13 @@ function applyRoomGift(room, { hostUser, hostUid, total, quantity, now, cfg }) {
     roomGiftDayKey: day,
     roomGiftWeekKey: week,
     roomGiftMonthKey: month,
+    todayDiamonds: (Number(o.todayDiamonds) || 0) + total,
+    weeklyValidTargetDiamonds: (Number(o.weeklyValidTargetDiamonds) || 0) + total,
     updatedAt: now,
   };
+  const seatMap = (o.weeklySeatDiamonds && typeof o.weeklySeatDiamonds === 'object') ? { ...o.weeklySeatDiamonds } : {};
+  if (seatKey) seatMap[seatKey] = (Number(seatMap[seatKey]) || 0) + total;
+  fields.weeklySeatDiamonds = seatMap;
   const oldGranted = Number(o.grantedLevel) || 1;
   let grantedLevel = oldGranted;
   let bonus = null;
@@ -1064,6 +1113,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     const idem = String(b.idempotencyKey || '').trim();
     const hostUid = String(b.hostUid || '').trim();
     const roomId = String(b.roomId || '').trim();
+    const seatKey = String(b.seatKey || '').trim();
 
     if (!toUid) return res.status(400).json({ ok: false, error: 'toUid is required' });
     if (fromUid === toUid) return res.status(400).json({ ok: false, error: 'cannot gift yourself' });
@@ -1073,6 +1123,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     const total = price * quantity;
     if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ ok: false, error: 'invalid total' });
     if (roomId && (roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId))) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    if (seatKey && !/^[A-Za-z0-9_-]{1,20}$/.test(seatKey)) return res.status(400).json({ ok: false, error: 'invalid seatKey' });
     // Room gifts credit the receiver's coins (legacy room watcher did this
     // client-side). New clients can opt out with creditReceiver:false.
     const creditReceiver = b.creditReceiver !== false;
@@ -1171,7 +1222,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
               roomGiftDayKey: '', roomGiftWeekKey: '', roomGiftMonthKey: '',
             });
           }
-          roomBonus = applyRoomGift(room, { hostUser, hostUid, total, quantity, now, cfg: roomCfg });
+          roomBonus = applyRoomGift(room, { hostUser, hostUid, total, quantity, now, cfg: roomCfg, seatKey });
           rankRoom = roomStateMirror(room);
           await room.save({ session });
         }
@@ -1282,6 +1333,234 @@ app.post('/api/rank/sync', writeLimiter, requireAuth, async (req, res) => {
     const fields = applyUserCounters(u, { rankCats: [], amount: 0, includeGiftSent: true, now: new Date() });
     await u.save();
     res.json({ ok: true, uid: req.user.uid, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ROOM PRESENCE + WEEKLY SEAT DIAMONDS
+// ---------------------------------------------------------------------------
+app.post('/api/rooms/:roomId/presence', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const action = String((req.body || {}).action || '');
+    if (action !== 'join' && action !== 'leave') return res.status(400).json({ ok: false, error: 'action must be join or leave' });
+    const out = await runTx(async (session) => {
+      let room = await RoomState.findOne({ roomId }).session(session);
+      if (!room) room = new RoomState({ roomId, hostUid: '', giftCoins: 0, giftCount: 0, grantedLevel: 1 });
+      const cur = Math.max(0, Number(room.listeners) || 0);
+      room.listeners = action === 'join' ? cur + 1 : Math.max(0, cur - 1);
+      room.updatedAt = new Date();
+      await room.save({ session });
+      return { roomId, action, listeners: room.listeners };
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/rooms/:roomId/weekly-seat', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const seatKey = String((req.body || {}).seatKey || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,20}$/.test(seatKey)) return res.status(400).json({ ok: false, error: 'invalid seatKey' });
+    const room = await RoomState.findOne({ roomId });
+    if (!room) return res.status(404).json({ ok: false, error: 'room state not found' });
+    const seatMap = (room.weeklySeatDiamonds && typeof room.weeklySeatDiamonds === 'object') ? { ...room.weeklySeatDiamonds } : {};
+    seatMap[seatKey] = 0;
+    room.weeklySeatDiamonds = seatMap;
+    room.updatedAt = new Date();
+    await room.save();
+    res.json({ ok: true, roomId, weekly_stats: { valid_target_diamonds: Number(room.weeklyValidTargetDiamonds) || 0, seat_diamonds: seatMap } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// SOCIAL — follow/unfollow, profile visits, chat unread, CP counters
+// ---------------------------------------------------------------------------
+app.post('/api/social/follow', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const meUid = req.user.uid;
+    const b = req.body || {};
+    const targetUid = String(b.targetUid || '').trim();
+    const follow = b.follow === true || b.follow === 'true';
+    if (!targetUid || targetUid === meUid) return res.status(400).json({ ok: false, error: 'invalid targetUid' });
+    const out = await runTx(async (session) => {
+      const me = await User.findOne({ uid: meUid }).session(session);
+      const target = await User.findOne({ uid: targetUid }).session(session);
+      if (!me || !target) throw httpError(404, 'user not found');
+      const following = Array.isArray(me.following) ? me.following.map(String) : [];
+      const followers = Array.isArray(target.followers) ? target.followers.map(String) : [];
+      let nextFollowing = following;
+      let nextFollowers = followers;
+      if (follow) {
+        if (!nextFollowing.includes(targetUid)) nextFollowing = [...nextFollowing, targetUid];
+        if (!nextFollowers.includes(meUid)) nextFollowers = [...nextFollowers, meUid];
+      } else {
+        nextFollowing = nextFollowing.filter((x) => x !== targetUid);
+        nextFollowers = nextFollowers.filter((x) => x !== meUid);
+      }
+      me.set({ following: nextFollowing, followingCount: nextFollowing.length });
+      target.set({ followers: nextFollowers, followersCount: nextFollowers.length });
+      await me.save({ session });
+      await target.save({ session });
+      return {
+        following: nextFollowing.includes(targetUid),
+        me: { uid: meUid, following: nextFollowing, followingCount: nextFollowing.length },
+        target: { uid: targetUid, followers: nextFollowers, followersCount: nextFollowers.length },
+      };
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/social/visit', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const meUid = req.user.uid;
+    const b = req.body || {};
+    const ownerUid = String(b.ownerUid || '').trim();
+    if (!ownerUid) return res.status(400).json({ ok: false, error: 'ownerUid is required' });
+    if (ownerUid === meUid) return res.json({ ok: true, skipped: true });
+    const owner = await User.findOne({ uid: ownerUid }).lean();
+    if (!owner) return res.status(404).json({ ok: false, error: 'owner not found' });
+    const visitor = await User.findOne({ uid: meUid }).lean();
+    const visitKey = `${ownerUid}_${meUid}`;
+    const visit = await runTx(async (session) => {
+      let doc = await ProfileVisit.findOne({ visitKey }).session(session);
+      const now = new Date();
+      if (!doc) doc = new ProfileVisit({ visitKey, visits: 0, createdAt: now });
+      doc.set({
+        ownerUid,
+        ownerName: String(b.ownerName || owner.name || ''),
+        visitorUid: meUid,
+        visitorName: String((visitor && visitor.name) || ''),
+        visits: (Number(doc.visits) || 0) + 1,
+        at: now,
+      });
+      await doc.save({ session });
+      return doc;
+    });
+    res.json({
+      ok: true,
+      id: visitKey,
+      visit: {
+        ownerUid: visit.ownerUid, ownerName: visit.ownerName || '', visitorUid: visit.visitorUid,
+        visitorName: visit.visitorName || '', visits: Number(visit.visits) || 0,
+        at: (visit.at || new Date()).toISOString(),
+      },
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/chats/:chatId/unread', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const chatId = String(req.params.chatId || '').trim();
+    if (!chatId || chatId.length > 200 || /[\x00-\x1f\x7f]/.test(chatId)) return res.status(400).json({ ok: false, error: 'invalid chatId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const action = String(b.action || '');
+    const targetUid = String(b.targetUid || '').trim();
+    if (action !== 'send' && action !== 'clear') return res.status(400).json({ ok: false, error: 'action must be send or clear' });
+    if (action === 'send' && !targetUid) return res.status(400).json({ ok: false, error: 'targetUid is required' });
+    let doc = await ChatCounter.findOne({ chatId });
+    if (!doc) doc = new ChatCounter({ chatId });
+    const o = doc.toObject();
+    const fields = {};
+    if (action === 'send') {
+      if (targetUid !== me && b.muted !== true) {
+        fields[`unread_${targetUid}`] = (Number(o[`unread_${targetUid}`]) || 0) + 1;
+      }
+    }
+    fields[`unread_${me}`] = 0;
+    doc.set({ ...fields, updatedAt: new Date() });
+    await doc.save();
+    const affected = { [`unread_${me}`]: 0 };
+    if (action === 'send' && targetUid !== me) {
+      affected[`unread_${targetUid}`] = fields[`unread_${targetUid}`] !== undefined ? fields[`unread_${targetUid}`] : (Number(o[`unread_${targetUid}`]) || 0);
+    }
+    res.json({ ok: true, chatId, fields: affected });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+function cpWaterFields(target, now) {
+  return { cpExp: (Number(target.cpExp) || 0) + 50, cpLastWater: now };
+}
+
+app.post('/api/cp/water', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const targetUid = String(b.targetUid || '').trim();
+    const bondId = String(b.bondId || '').trim();
+    if (!targetUid) return res.status(400).json({ ok: false, error: 'targetUid is required' });
+    const out = await runTx(async (session) => {
+      const target = await User.findOne({ uid: targetUid }).session(session);
+      if (!target) throw httpError(404, 'user not found');
+      const now = new Date();
+      const fields = cpWaterFields(target, now);
+      target.set(fields);
+      await target.save({ session });
+      let bond = null;
+      if (bondId) {
+        let bc = await CpBondCounter.findOne({ bondId }).session(session);
+        if (!bc) bc = new CpBondCounter({ bondId, cpExp: 0, blessingsCount: 0, loveTreeWateredBy: {} });
+        const watered = (bc.loveTreeWateredBy && typeof bc.loveTreeWateredBy === 'object') ? { ...bc.loveTreeWateredBy } : {};
+        watered[me] = now;
+        bc.set({ cpExp: (Number(bc.cpExp) || 0) + 50, loveTreeWateredBy: watered, updatedAt: now });
+        await bc.save({ session });
+        bond = { bondId, cpExp: bc.cpExp, blessingsCount: Number(bc.blessingsCount) || 0, loveTreeWateredBy: bc.loveTreeWateredBy || {} };
+      }
+      return { targetUid, fields: { cpExp: fields.cpExp, cpLastWater: now.toISOString() }, bond };
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/bless', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const targetUid = String(b.targetUid || '').trim();
+    const bondId = String(b.bondId || '').trim();
+    if (!targetUid) return res.status(400).json({ ok: false, error: 'targetUid is required' });
+    const out = await runTx(async (session) => {
+      const target = await User.findOne({ uid: targetUid }).session(session);
+      if (!target) throw httpError(404, 'user not found');
+      const now = new Date();
+      const nextBless = (Number(target.cpBlessings) || 0) + 1;
+      target.set({ cpBlessings: nextBless });
+      await target.save({ session });
+      let bond = null;
+      if (bondId) {
+        let bc = await CpBondCounter.findOne({ bondId }).session(session);
+        if (!bc) bc = new CpBondCounter({ bondId, cpExp: 0, blessingsCount: 0, loveTreeWateredBy: {} });
+        bc.set({ blessingsCount: (Number(bc.blessingsCount) || 0) + 1, updatedAt: now });
+        await bc.save({ session });
+        bond = { bondId, cpExp: Number(bc.cpExp) || 0, blessingsCount: bc.blessingsCount, loveTreeWateredBy: bc.loveTreeWateredBy || {} };
+      }
+      return { targetUid, cpBlessings: nextBless, bond };
+    });
+    res.json({ ok: true, ...out });
   } catch (err) {
     respondError(res, err);
   }
@@ -2088,13 +2367,104 @@ app.post('/api/admin/rooms/import', requireAdmin, async (req, res) => {
       delete set._id; delete set.id; delete set.roomId; delete set.__v; delete set.createdAt;
       if (raw.hostId !== undefined && set.hostUid === undefined) set.hostUid = String(raw.hostId || '');
       delete set.hostId;
-      for (const k of ['giftCoins', 'giftCount', 'grantedLevel', 'room_today', 'room_week', 'room_month', 'room_all']) {
+      for (const k of ['giftCoins', 'giftCount', 'grantedLevel', 'room_today', 'room_week', 'room_month', 'room_all', 'listeners', 'todayDiamonds', 'weeklyValidTargetDiamonds']) {
         if (set[k] !== undefined) set[k] = Number(set[k]) || 0;
       }
       set.updatedAt = new Date();
       await RoomState.findOneAndUpdate(
         { roomId },
         { $set: set, $setOnInsert: { roomId, createdAt: new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/profile-visits/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).visits) ? req.body.visits : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'visits[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 visits per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const ownerUid = String(raw.ownerUid || '').trim();
+      const visitorUid = String(raw.visitorUid || '').trim();
+      if (!ownerUid || !visitorUid) continue;
+      const visitKey = String(raw.visitKey || `${ownerUid}_${visitorUid}`);
+      const set = { ...raw };
+      delete set._id; delete set.visitKey; delete set.id;
+      set.ownerUid = ownerUid; set.visitorUid = visitorUid; set.visits = Number(set.visits) || 0;
+      if (set.at) { const d = new Date(set.at); set.at = Number.isNaN(d.getTime()) ? new Date() : d; }
+      await ProfileVisit.findOneAndUpdate(
+        { visitKey },
+        { $set: set, $setOnInsert: { visitKey, createdAt: new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/chat-counters/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).chats) ? req.body.chats : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'chats[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 chats per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const chatId = String(raw.chatId || raw.id || '').trim();
+      if (!chatId) continue;
+      const fields = (raw.fields && typeof raw.fields === 'object') ? raw.fields : raw;
+      const set = {};
+      for (const [k, v] of Object.entries(fields)) {
+        if (k.startsWith('unread_')) set[k] = Number(v) || 0;
+      }
+      if (!Object.keys(set).length) continue;
+      set.updatedAt = new Date();
+      await ChatCounter.findOneAndUpdate(
+        { chatId },
+        { $set: set, $setOnInsert: { chatId, createdAt: new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/cp-bonds/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).bonds) ? req.body.bonds : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'bonds[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 bonds per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const bondId = String(raw.bondId || raw.id || '').trim();
+      if (!bondId) continue;
+      const set = {
+        cpExp: Number(raw.cpExp) || 0,
+        blessingsCount: Number(raw.blessingsCount) || 0,
+        loveTreeWateredBy: (raw.loveTreeWateredBy && typeof raw.loveTreeWateredBy === 'object') ? raw.loveTreeWateredBy : {},
+        updatedAt: new Date(),
+      };
+      await CpBondCounter.findOneAndUpdate(
+        { bondId },
+        { $set: set, $setOnInsert: { bondId, createdAt: new Date() } },
         { upsert: true, setDefaultsOnInsert: true, runValidators: false }
       );
       updated++;
