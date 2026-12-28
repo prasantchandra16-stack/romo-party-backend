@@ -227,12 +227,79 @@ const settingSchema = new mongoose.Schema(
   { collection: 'app_config', minimize: false }
 );
 
+const gameRoundSchema = new mongoose.Schema(
+  {
+    roundId: { type: String, required: true, unique: true, index: true },
+    mode: { type: String, required: true, index: true },
+    roomId: { type: String, required: true, index: true },
+    profile: { type: String, default: 'standard' },
+    phase: { type: String, default: 'betting' },
+    openAt: Date,
+    closeAt: Date,
+    resultAt: { type: Date, default: null },
+    resultIndex: { type: Number, default: null },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'game_rounds', strict: false, minimize: false }
+);
+const gameRoomStateSchema = new mongoose.Schema(
+  {
+    stateKey: { type: String, required: true, unique: true, index: true },
+    mode: String,
+    roomId: String,
+    roundId: String,
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'game_room_states', strict: false, minimize: false }
+);
+const gameBetSchema = new mongoose.Schema(
+  {
+    betKey: { type: String, required: true, unique: true, index: true },
+    mode: { type: String, required: true, index: true },
+    roomId: { type: String, required: true, index: true },
+    roundId: { type: String, required: true, index: true },
+    uid: { type: String, required: true, index: true },
+    bets: { type: [Number], default: [] },
+    total: { type: Number, default: 0 },
+    settled: { type: Boolean, default: false, index: true },
+    win: { type: Number, default: 0 },
+    resultIndex: { type: Number, default: null },
+    settledAt: { type: Date, default: null },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'game_bets', strict: false, minimize: false }
+);
+gameBetSchema.index({ mode: 1, roomId: 1, settled: 1 });
+const gameResultSchema = new mongoose.Schema(
+  {
+    resultKey: { type: String, required: true, unique: true, index: true },
+    roundId: { type: String, required: true, index: true },
+    mode: { type: String, required: true, index: true },
+    roomId: { type: String, required: true, index: true },
+    uid: { type: String, required: true, index: true },
+    total: { type: Number, default: 0 },
+    win: { type: Number, default: 0 },
+    food: { type: String, default: '' },
+    emoji: { type: String, default: '' },
+    multiplier: { type: Number, default: 0 },
+    resultIndex: { type: Number, default: null },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'game_results', strict: false, minimize: false }
+);
+gameResultSchema.index({ mode: 1, roomId: 1, createdAt: -1 });
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
 const StoreItem = mongoose.models.StoreItem || mongoose.model('StoreItem', storeItemSchema);
 const Agency = mongoose.models.Agency || mongoose.model('Agency', agencySchema);
 const LevelConfig = mongoose.models.LevelConfig || mongoose.model('LevelConfig', levelConfigSchema);
 const Setting = mongoose.models.Setting || mongoose.model('Setting', settingSchema);
+const GameRound = mongoose.models.GameRound || mongoose.model('GameRound', gameRoundSchema);
+const GameRoomState = mongoose.models.GameRoomState || mongoose.model('GameRoomState', gameRoomStateSchema);
+const GameBet = mongoose.models.GameBet || mongoose.model('GameBet', gameBetSchema);
+const GameResult = mongoose.models.GameResult || mongoose.model('GameResult', gameResultSchema);
 
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
@@ -1512,6 +1579,423 @@ app.post('/api/games/slots', writeLimiter, requireAuth, async (req, res) => {
       return { game, bet, payout, grid, wallet: rewardWallet(u), transaction: tx };
     });
     res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ROOM GAMES — Greedy Cat + Greedy Wheel shared round engine
+// Server owns the round clock, CSPRNG result and wallet settlement. Clients
+// poll state and only place bets; they never settle or decide outcomes.
+// ---------------------------------------------------------------------------
+const ROOM_GAME_MODES = ['wheel', 'greedy_cat'];
+const ROOM_GAME_BETTING_MS = 15000;
+const ROOM_GAME_RESULT_MS = 5000;
+const ROOM_GAME_DEFAULT_CHIPS = [100, 500, 1000, 5000, 10000];
+const GREEDY_FOOD_NAMES = ['Veggies', 'Fish', 'Shrimp', 'Goat', 'Chicken', 'Fruit', 'Soup', 'Meat'];
+const GREEDY_FOOD_EMOJIS = ['🥬', '🐟', '🦐', '🐐', '🍗', '🍓', '🍲', '🥩'];
+const GREEDY_MULTIPLIERS = [5, 10, 15, 25, 45, 5, 10, 15];
+const GREEDY_HUB_INDEX = 8;
+const GREEDY_PROFILE_WEIGHTS = Object.freeze({
+  tight: [4, 120, 120, 60, 40, 120, 120, 20, 50],
+  standard: [9, 120, 120, 60, 40, 120, 120, 24, 40],
+  generous: [18, 120, 120, 60, 40, 120, 120, 30, 30],
+});
+const WHEEL_FOODS = Object.freeze([
+  { food: 'FISH', emoji: '🐟', multiplier: 10 },
+  { food: 'CHICKEN', emoji: '🍗', multiplier: 45 },
+  { food: 'CARROT', emoji: '🥕', multiplier: 5 },
+  { food: 'PUMPKIN', emoji: '🎃', multiplier: 5 },
+  { food: 'CORN', emoji: '🌽', multiplier: 5 },
+  { food: 'MOUSE', emoji: '🐭', multiplier: 25 },
+  { food: 'SHRIMP', emoji: '🍤', multiplier: 15 },
+  { food: 'TOMATO', emoji: '🍅', multiplier: 5 },
+]);
+let roomGameConfigCache = { at: 0, value: null };
+
+function parseRoomGameMode(value) {
+  const mode = String(value || '');
+  if (!ROOM_GAME_MODES.includes(mode)) throw httpError(400, 'mode must be wheel or greedy_cat');
+  return mode;
+}
+function parseRoomId(value) {
+  const roomId = String(value || '').trim();
+  if (!roomId) throw httpError(400, 'roomId is required');
+  if (roomId.length > 128) throw httpError(400, 'roomId is too long');
+  if (/[\x00-\x1f\x7f]/.test(roomId)) throw httpError(400, 'invalid roomId');
+  return roomId;
+}
+async function getGreedyRoomConfig() {
+  if (roomGameConfigCache.value && Date.now() - roomGameConfigCache.at < 30000) return roomGameConfigCache.value;
+  let greedy = {};
+  try {
+    const [specific, main] = await Promise.all([
+      Setting.findOne({ key: 'greedy' }).lean(),
+      Setting.findOne({ key: 'main' }).lean(),
+    ]);
+    if (specific && specific.value && typeof specific.value === 'object' && !Array.isArray(specific.value)) greedy = { ...greedy, ...specific.value };
+    if (main && main.value && main.value.greedy && typeof main.value.greedy === 'object' && !Array.isArray(main.value.greedy)) greedy = { ...main.value.greedy, ...greedy };
+  } catch (_) {}
+  const profile = ['tight', 'standard', 'generous'].includes(greedy.profile) ? greedy.profile : 'standard';
+  let chips = Array.isArray(greedy.chips) ? greedy.chips.map((x) => Number(x)).filter((x) => Number.isSafeInteger(x) && x > 0) : [];
+  if (!chips.length) chips = ROOM_GAME_DEFAULT_CHIPS.slice();
+  const maxStake = Number.isSafeInteger(Number(greedy.maxStake)) && Number(greedy.maxStake) > 0 ? Number(greedy.maxStake) : 100000;
+  roomGameConfigCache = { at: Date.now(), value: { profile, chips, maxStake } };
+  return roomGameConfigCache.value;
+}
+function roomGameNewRound(mode, roomId, profile) {
+  const now = new Date();
+  return {
+    roundId: `${now.getTime().toString(36)}-${crypto.randomBytes(6).toString('hex')}`,
+    mode,
+    roomId,
+    profile: mode === 'greedy_cat' ? profile : 'standard',
+    phase: 'betting',
+    openAt: now,
+    closeAt: new Date(now.getTime() + ROOM_GAME_BETTING_MS),
+    resultAt: null,
+    resultIndex: null,
+    createdAt: now,
+  };
+}
+function roomGamePickResult(mode, profile) {
+  if (mode === 'wheel') return crypto.randomInt(0, WHEEL_FOODS.length);
+  const weights = GREEDY_PROFILE_WEIGHTS[profile] || GREEDY_PROFILE_WEIGHTS.standard;
+  const total = weights.reduce((a, b) => a + b, 0);
+  let roll = crypto.randomInt(0, total);
+  for (let i = 0; i < weights.length; i++) {
+    roll -= weights[i];
+    if (roll < 0) return i;
+  }
+  return weights.length - 1;
+}
+function roomGameResultMeta(mode, resultIndex) {
+  const idx = Number(resultIndex);
+  if (mode === 'wheel') {
+    const f = WHEEL_FOODS[idx];
+    return f ? { food: f.food, emoji: f.emoji, multiplier: f.multiplier } : { food: '', emoji: '', multiplier: 0 };
+  }
+  if (idx === GREEDY_HUB_INDEX) return { food: 'Greedy Cat', emoji: '🐾', multiplier: 0 };
+  return {
+    food: GREEDY_FOOD_NAMES[idx] || '',
+    emoji: GREEDY_FOOD_EMOJIS[idx] || '',
+    multiplier: GREEDY_MULTIPLIERS[idx] || 0,
+  };
+}
+function roomGamePayout(mode, bet, resultIndex) {
+  const idx = Number(resultIndex);
+  if (mode === 'wheel') {
+    const meta = roomGameResultMeta('wheel', idx);
+    return (Number(bet.total) || 0) * (Number(meta.multiplier) || 0);
+  }
+  if (idx === GREEDY_HUB_INDEX) return 0;
+  const stake = Array.isArray(bet.bets) ? Number(bet.bets[idx]) || 0 : 0;
+  return stake * (GREEDY_MULTIPLIERS[idx] || 0);
+}
+function roomGamePublicRound(round, now) {
+  if (!round) return null;
+  const closeMs = round.closeAt ? new Date(round.closeAt).getTime() : 0;
+  const resultMs = round.resultAt ? new Date(round.resultAt).getTime() : 0;
+  const phase = round.phase || 'betting';
+  return {
+    roundId: round.roundId || '',
+    phase,
+    profile: round.profile || 'standard',
+    openAt: round.openAt || null,
+    closeAt: round.closeAt || null,
+    resultAt: round.resultAt || null,
+    resultIndex: round.resultIndex === undefined ? null : round.resultIndex,
+    secondsLeft: phase === 'betting' ? Math.max(0, Math.ceil((closeMs - now.getTime()) / 1000)) : 0,
+    resultSecondsLeft: phase === 'result' ? Math.max(0, Math.ceil((resultMs + ROOM_GAME_RESULT_MS - now.getTime()) / 1000)) : 0,
+  };
+}
+function normalizeRoomBets(v) {
+  const out = [];
+  for (let i = 0; i < 8; i++) out.push(Array.isArray(v) ? Number(v[i]) || 0 : 0);
+  return out;
+}
+
+// Settles any unsettled bets whose round already has a result. Idempotent:
+// two clients polling at once race safely on the per-bet transaction + unique
+// ledger key, so a bet can never be paid twice.
+async function settleRoomBets(mode, roomId) {
+  const pending = await GameBet.find({ mode, roomId, settled: false }).sort({ createdAt: 1 }).limit(50).lean();
+  for (const pb of pending) {
+    const round = await GameRound.findOne({ roundId: pb.roundId }).lean();
+    if (!round || round.phase !== 'result' || round.resultIndex === null || round.resultIndex === undefined) continue;
+    const resultIndex = Number(round.resultIndex);
+    const payout = roomGamePayout(mode, pb, resultIndex);
+    try {
+      await runTx(async (session) => {
+        const bet = await GameBet.findOne({ _id: pb._id, settled: false }).session(session);
+        if (!bet) return;
+        const user = await User.findOne({ uid: bet.uid }).session(session);
+        const meta = roomGameResultMeta(mode, resultIndex);
+        const now = new Date();
+        bet.settled = true;
+        bet.win = payout;
+        bet.resultIndex = resultIndex;
+        bet.settledAt = now;
+        bet.updatedAt = now;
+        await bet.save({ session });
+        let balanceAfter = null;
+        if (user) {
+          balanceAfter = (Number(user.coins) || 0) + payout;
+          user.coins = balanceAfter;
+          user.updatedAt = now;
+          await user.save({ session });
+        }
+        await GameResult.create(
+          [{
+            resultKey: `${mode}:${bet.roundId}:${bet.uid}`,
+            roundId: bet.roundId,
+            mode,
+            roomId: bet.roomId,
+            uid: bet.uid,
+            total: Number(bet.total) || 0,
+            win: payout,
+            food: meta.food,
+            emoji: meta.emoji,
+            multiplier: meta.multiplier,
+            resultIndex,
+            createdAt: now,
+          }],
+          { session, ordered: true }
+        );
+        if (payout > 0 && user) {
+          await Transaction.create(
+            [{
+              uid: bet.uid,
+              type: mode === 'wheel' ? 'greedy_wheel_win' : 'greedy_cat_win',
+              currency: 'coins',
+              amount: payout,
+              balanceAfter,
+              idempotencyKey: `${bet.betKey}:win`,
+              meta: { mode, roomId: bet.roomId, roundId: bet.roundId, resultIndex, total: Number(bet.total) || 0, payout },
+            }],
+            { session, ordered: true }
+          );
+        }
+      });
+    } catch (err) {
+      // A concurrent settlement may have won the race; that is safe. Keep the
+      // rest of the queue moving and let the next poll retry any real failure.
+      if (!(err && err.code === 11000)) console.error('[game settle]', err && err.message);
+    }
+  }
+}
+
+// Advances the shared round when its clock crosses close/result boundaries.
+// Fast path is read-only; only transitions/creation run in a transaction.
+async function ensureRoomState(mode, roomId) {
+  const cfg = await getGreedyRoomConfig();
+  const stateKey = `${mode}:${roomId}`;
+  const preState = await GameRoomState.findOne({ stateKey }).lean();
+  const preRound = preState && preState.roundId ? await GameRound.findOne({ roundId: preState.roundId }).lean() : null;
+  const now = new Date();
+  if (preRound) {
+    const closeMs = preRound.closeAt ? new Date(preRound.closeAt).getTime() : 0;
+    const resultMs = preRound.resultAt ? new Date(preRound.resultAt).getTime() : 0;
+    if (preRound.phase === 'betting' && now.getTime() < closeMs) {
+      await settleRoomBets(mode, roomId);
+      return preRound;
+    }
+    if (preRound.phase === 'result' && preRound.resultAt && now.getTime() < resultMs + ROOM_GAME_RESULT_MS) {
+      await settleRoomBets(mode, roomId);
+      return preRound;
+    }
+  }
+  const round = await runTx(async (session) => {
+    let state = await GameRoomState.findOne({ stateKey }).session(session);
+    let cur = null;
+    if (state && state.roundId) cur = await GameRound.findOne({ roundId: state.roundId }).session(session);
+    const txNow = new Date();
+    if (!cur) {
+      const created = (await GameRound.create([roomGameNewRound(mode, roomId, cfg.profile)], { session, ordered: true }))[0];
+      if (!state) state = new GameRoomState({ stateKey, mode, roomId });
+      state.roundId = created.roundId;
+      state.updatedAt = txNow;
+      await state.save({ session });
+      return created;
+    }
+    if (cur.phase === 'betting' && cur.closeAt && txNow.getTime() >= new Date(cur.closeAt).getTime()) {
+      cur.phase = 'result';
+      cur.resultAt = txNow;
+      cur.resultIndex = roomGamePickResult(mode, cur.profile);
+      await cur.save({ session });
+      return cur;
+    }
+    if (cur.phase === 'result' && cur.resultAt && txNow.getTime() >= new Date(cur.resultAt).getTime() + ROOM_GAME_RESULT_MS) {
+      const created = (await GameRound.create([roomGameNewRound(mode, roomId, cfg.profile)], { session, ordered: true }))[0];
+      state.roundId = created.roundId;
+      state.updatedAt = txNow;
+      await state.save({ session });
+      return created;
+    }
+    return cur;
+  });
+  await settleRoomBets(mode, roomId);
+  return round;
+}
+
+async function roomStateSnapshot(mode, roomId, uid) {
+  const round = await ensureRoomState(mode, roomId);
+  const now = new Date();
+  const bet = await GameBet.findOne({ mode, roomId, roundId: round.roundId, uid }).lean();
+  const user = await User.findOne({ uid }).lean();
+  return {
+    ok: true,
+    mode,
+    roomId,
+    serverNow: now.toISOString(),
+    round: roomGamePublicRound(round, now),
+    myBets: normalizeRoomBets(bet && bet.bets),
+    myTotal: Number(bet && bet.total) || 0,
+    myWin: Number(bet && bet.win) || 0,
+    settled: !!(bet && bet.settled),
+    hasBet: !!bet,
+    wallet: rewardWallet(user || {}),
+    replayed: false,
+  };
+}
+
+app.get('/api/games/room/state', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const mode = parseRoomGameMode(req.query.mode);
+    const roomId = parseRoomId(req.query.roomId);
+    res.set('Cache-Control', 'no-store');
+    const snap = await roomStateSnapshot(mode, roomId, req.user.uid);
+    res.json(snap);
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.get('/api/games/room/history', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const mode = parseRoomGameMode(req.query.mode);
+    const roomId = parseRoomId(req.query.roomId);
+    await settleRoomBets(mode, roomId);
+    const [recent, top] = await Promise.all([
+      GameResult.find({ mode, roomId }).sort({ createdAt: -1 }).limit(10).lean(),
+      GameResult.aggregate([
+        { $match: { mode, win: { $gt: 0 } } },
+        { $group: { _id: '$uid', win: { $sum: '$win' } } },
+        { $sort: { win: -1 } },
+        { $limit: 5 },
+      ]),
+    ]);
+    res.json({
+      ok: true,
+      mode,
+      roomId,
+      recentResults: recent.map((r) => ({
+        roundId: r.roundId,
+        uid: r.uid,
+        food: r.food,
+        emoji: r.emoji,
+        multiplier: r.multiplier,
+        win: r.win,
+        total: r.total,
+        resultIndex: r.resultIndex,
+        createdAt: r.createdAt,
+      })),
+      topWinners: top.map((t) => ({ uid: t._id, win: Number(t.win) || 0 })),
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/games/room/bet', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const uid = req.user.uid;
+    const mode = parseRoomGameMode(b.mode);
+    const roomId = parseRoomId(b.roomId);
+    const roundId = String(b.roundId || '').trim();
+    const amount = Number(b.amount);
+    const idem = String(b.idempotencyKey || '').trim();
+    if (!roundId) return res.status(400).json({ ok: false, error: 'roundId is required' });
+    if (!Number.isSafeInteger(amount) || amount <= 0) return res.status(400).json({ ok: false, error: 'amount must be a positive integer' });
+    if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
+    if (idem.length > 160) return res.status(400).json({ ok: false, error: 'idempotencyKey is too long' });
+    let slot = null;
+    if (mode === 'greedy_cat') {
+      slot = Number(b.slot);
+      if (!Number.isSafeInteger(slot) || slot < 0 || slot > 7) return res.status(400).json({ ok: false, error: 'slot must be 0..7' });
+    }
+    const cfg = await getGreedyRoomConfig();
+    if (amount > cfg.maxStake) return res.status(400).json({ ok: false, error: `max stake per round is ${cfg.maxStake}` });
+    const idemKey = `${idem}:room_bet`;
+    const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+    if (prev) {
+      const snap = await roomStateSnapshot(mode, roomId, uid);
+      return res.json({ ...snap, replayed: true, transaction: prev });
+    }
+    await ensureRoomState(mode, roomId);
+    let tx = null;
+    try {
+      tx = await runTx(async (session) => {
+        const state = await GameRoomState.findOne({ stateKey: `${mode}:${roomId}` }).session(session);
+        if (!state || state.roundId !== roundId) throw httpError(409, 'round changed, refresh and try again');
+        const round = await GameRound.findOne({ roundId }).session(session);
+        if (!round || round.phase !== 'betting') throw httpError(409, 'betting is closed for this round');
+        const now = new Date();
+        if (round.closeAt && now.getTime() >= new Date(round.closeAt).getTime()) throw httpError(409, 'betting is closed for this round');
+        const user = await User.findOne({ uid }).session(session);
+        if (!user) throw httpError(404, 'user not found');
+        const oldCoins = Number(user.coins) || 0;
+        if (oldCoins < amount) throw httpError(400, 'insufficient coins');
+        const betKey = `${mode}:${roundId}:${uid}`;
+        let bet = await GameBet.findOne({ betKey }).session(session);
+        if (!bet) {
+          bet = new GameBet({ betKey, mode, roomId, roundId, uid, bets: Array(8).fill(0), total: 0, settled: false, win: 0 });
+        }
+        const existingTotal = Number(bet.total) || 0;
+        if (mode === 'wheel' && existingTotal > 0) throw httpError(409, 'bet already placed for this round');
+        if (mode === 'greedy_cat') {
+          const bets = normalizeRoomBets(bet.bets);
+          bets[slot] += amount;
+          bet.bets = bets;
+        }
+        bet.total = existingTotal + amount;
+        bet.updatedAt = now;
+        user.coins = oldCoins - amount;
+        user.updatedAt = now;
+        await user.save({ session });
+        await bet.save({ session });
+        const [createdTx] = await Transaction.create(
+          [{
+            uid,
+            type: mode === 'wheel' ? 'greedy_wheel_bet' : 'greedy_cat_bet',
+            currency: 'coins',
+            amount: -amount,
+            balanceAfter: user.coins,
+            idempotencyKey: idemKey,
+            meta: { mode, roomId, roundId, slot, amount, total: bet.total },
+          }],
+          { session, ordered: true }
+        );
+        return createdTx;
+      });
+    } catch (e) {
+      if (e && e.code === 11000) {
+        const p = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+        if (p) {
+          const snap = await roomStateSnapshot(mode, roomId, uid);
+          return res.json({ ...snap, replayed: true, transaction: p });
+        }
+        throw httpError(409, 'bet already in progress, retry');
+      }
+      throw e;
+    }
+    const snap = await roomStateSnapshot(mode, roomId, uid);
+    res.json({ ...snap, transaction: tx });
   } catch (err) {
     respondError(res, err);
   }
