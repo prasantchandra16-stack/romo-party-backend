@@ -150,6 +150,10 @@ const userSchema = new mongoose.Schema(
     lastClaimAt: { type: Date, default: null },
     luckySpinDay: { type: String, default: '' },
     luckySpinCount: { type: Number, default: 0 },
+    bonusPool: { type: Number, default: 0 },
+    bonusPoolDate: { type: String, default: '' },
+    bonusPending: { type: Number, default: 0 },
+    lastBonusAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
     lastLoginAt: { type: Date, default: Date.now },
   },
@@ -780,6 +784,22 @@ app.post('/api/wallet/topup', writeLimiter, requireAuth, async (req, res) => {
 // GIFT SEND — atomic wallet debit + transaction log
 // Body: { fromUid, toUid, giftId?, giftName?, price, currency?: coins|diamonds|vCoins, idempotencyKey? }
 // ---------------------------------------------------------------------------
+function hostBonusSnapshot(uid, doc) {
+  if (!uid || !doc) return null;
+  const o = typeof doc.toObject === 'function' ? doc.toObject() : doc;
+  return { uid, bonusPool: Number(o.bonusPool) || 0, bonusPending: Number(o.bonusPending) || 0, bonusPoolDate: String(o.bonusPoolDate || '') };
+}
+function applyHostBonus(host, total, today) {
+  if (!host) return null;
+  const o = host.toObject();
+  const pool = Number(o.bonusPool) || 0;
+  const pending = Number(o.bonusPending) || 0;
+  const nextPool = String(o.bonusPoolDate || '') === today ? pool + total : total;
+  const nextPending = String(o.bonusPoolDate || '') === today ? pending : (pool > 0 ? pool : pending);
+  host.set({ bonusPool: nextPool, bonusPoolDate: today, bonusPending: nextPending });
+  return { uid: host.uid, bonusPool: nextPool, bonusPending: nextPending, bonusPoolDate: today };
+}
+
 app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
@@ -798,18 +818,25 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 999) return res.status(400).json({ ok: false, error: 'quantity must be 1..999' });
     const total = price * quantity;
     if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ ok: false, error: 'invalid total' });
+    const hostUid = String(b.hostUid || '').trim();
 
     if (idem) {
       const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
       if (prev) {
         const sender = await User.findOne({ uid: fromUid }).lean();
         const receiver = await User.findOne({ uid: toUid }).lean();
+        let hostBonus = null;
+        if (hostUid) {
+          const h = hostUid === toUid ? receiver : hostUid === fromUid ? sender : await User.findOne({ uid: hostUid }).lean();
+          hostBonus = hostBonusSnapshot(hostUid, h);
+        }
         return res.json({
           ok: true,
           duplicate: true,
           transaction: prev,
           wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
           receiver: receiver ? { charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
+          hostBonus,
         });
       }
     }
@@ -837,6 +864,18 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
         receiver.giftReceived = (Number(receiver.giftReceived) || 0) + total;
         receiver.hostScore = (Number(receiver.hostScore) || 0) + total;
         await receiver.save({ session });
+
+        let hostBonus = null;
+        if (hostUid) {
+          let host = null;
+          if (hostUid === toUid) host = receiver;
+          else if (hostUid === fromUid) host = sender;
+          else host = await User.findOne({ uid: hostUid }).session(session);
+          if (host) {
+            hostBonus = applyHostBonus(host, total, istDayKey(new Date()));
+            await host.save({ session });
+          }
+        }
 
         const [txSend, txRecv] = await Transaction.create(
           [
@@ -878,6 +917,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
           receiverTransaction: txRecv,
           wallet: { [currency]: sender[currency], wealthExp: newWealthExp, wealthLevel: sender.wealthLevel, giftSent: sender.giftSent },
           receiver: { charmExp: newCharmExp, charmLevel: receiver.charmLevel, giftReceived: receiver.giftReceived, hostScore: receiver.hostScore },
+          hostBonus,
         };
       });
     } catch (e) {
@@ -885,12 +925,18 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
         const prev = await Transaction.findOne({ idempotencyKey: `${idem}:send` }).lean();
         const sender = await User.findOne({ uid: fromUid }).lean();
         const receiver = await User.findOne({ uid: toUid }).lean();
+        let hostBonus = null;
+        if (hostUid) {
+          const h = hostUid === toUid ? receiver : hostUid === fromUid ? sender : await User.findOne({ uid: hostUid }).lean();
+          hostBonus = hostBonusSnapshot(hostUid, h);
+        }
         return res.json({
           ok: true,
           duplicate: true,
           transaction: prev,
           wallet: sender ? { [currency]: sender[currency] || 0, wealthExp: sender.wealthExp || 0, wealthLevel: sender.wealthLevel || 0, giftSent: sender.giftSent || 0 } : null,
           receiver: receiver ? { charmExp: receiver.charmExp || 0, charmLevel: receiver.charmLevel || 0, giftReceived: receiver.giftReceived || 0, hostScore: receiver.hostScore || 0 } : null,
+          hostBonus,
         });
       }
       throw e;
@@ -1082,7 +1128,7 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
     const type = String(b.rewardType || '');
     const uid = req.user.uid;
     const idem = String(b.idempotencyKey || '').trim();
-    if (type !== 'daily_streak' && type !== 'welcome_gift' && type !== 'level_milestones') return res.status(400).json({ ok: false, error: 'unsupported rewardType' });
+    if (type !== 'daily_streak' && type !== 'welcome_gift' && type !== 'level_milestones' && type !== 'daily_bonus') return res.status(400).json({ ok: false, error: 'unsupported rewardType' });
     if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
     const idemKey = `${idem}:reward:${type}`;
     const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
@@ -1096,6 +1142,18 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
           reward: { coins: prev.amount || 0, maxDays: WELCOME_GIFT_MAX_DAYS, items: WELCOME_GIFT_ITEMS },
           wallet: u ? rewardWallet(u) : null,
           inventory: welcomeInventory(u),
+          transaction: prev,
+        });
+      }
+      if (type === 'daily_bonus') {
+        return res.json({
+          ok: true,
+          replayed: true,
+          rewardType: 'daily_bonus',
+          reward: { diamonds: prev.amount || 0 },
+          wallet: u ? rewardWallet(u) : null,
+          bonusPending: u ? Number(u.bonusPending) || 0 : 0,
+          lastBonusAt: u ? u.lastBonusAt || null : null,
           transaction: prev,
         });
       }
@@ -1180,6 +1238,30 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
           inventory: welcomeInventory(u.toObject()),
           transaction: tx,
         };
+      });
+      return res.json({ ok: true, ...out });
+    }
+
+    if (type === 'daily_bonus') {
+      const cfg = await Setting.findOne({ key: 'main' }).lean();
+      const rate = Number(cfg && cfg.value && cfg.value.bonusRate) > 0 ? Number(cfg.value.bonusRate) : 0.02;
+      const minBase = 100;
+      const out = await runTx(async (session) => {
+        const u = await User.findOne({ uid }).session(session);
+        if (!u) throw httpError(404, 'user not found');
+        const pending = Number(u.get('bonusPending')) || 0;
+        if (pending < minBase) return { alreadyClaimed: true, rewardType: 'daily_bonus', reward: { diamonds: 0 }, wallet: rewardWallet(u), bonusPending: pending, lastBonusAt: u.get('lastBonusAt') || null };
+        const gems = Math.floor(pending * rate);
+        if (gems <= 0) return { alreadyClaimed: true, rewardType: 'daily_bonus', reward: { diamonds: 0 }, wallet: rewardWallet(u), bonusPending: pending, lastBonusAt: u.get('lastBonusAt') || null };
+        u.diamonds = (Number(u.diamonds) || 0) + gems;
+        const now = new Date();
+        u.set({ bonusPending: 0, lastBonusAt: now, updatedAt: now });
+        await u.save({ session });
+        const [tx] = await Transaction.create(
+          [{ uid, type: 'reward_daily_bonus', currency: 'diamonds', amount: gems, balanceAfter: u.diamonds, idempotencyKey: idemKey, meta: { pending, rate } }],
+          { session, ordered: true }
+        );
+        return { rewardType: 'daily_bonus', reward: { diamonds: gems }, wallet: rewardWallet(u), bonusPending: 0, lastBonusAt: now, transaction: tx };
       });
       return res.json({ ok: true, ...out });
     }
