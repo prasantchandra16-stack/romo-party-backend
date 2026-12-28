@@ -280,6 +280,17 @@ const cpBondCounterSchema = new mongoose.Schema(
   { collection: 'cp_bond_counters', strict: false, minimize: false }
 );
 
+const roomMessageSchema = new mongoose.Schema(
+  {
+    messageId: { type: String, required: true, unique: true, index: true },
+    roomId: { type: String, required: true, index: true },
+    uid: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'room_messages', strict: false, minimize: false }
+);
+roomMessageSchema.index({ roomId: 1, createdAt: -1 });
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
 const StoreItem = mongoose.models.StoreItem || mongoose.model('StoreItem', storeItemSchema);
@@ -290,6 +301,7 @@ const RoomState = mongoose.models.RoomState || mongoose.model('RoomState', roomS
 const ProfileVisit = mongoose.models.ProfileVisit || mongoose.model('ProfileVisit', profileVisitSchema);
 const ChatCounter = mongoose.models.ChatCounter || mongoose.model('ChatCounter', chatCounterSchema);
 const CpBondCounter = mongoose.models.CpBondCounter || mongoose.model('CpBondCounter', cpBondCounterSchema);
+const RoomMessage = mongoose.models.RoomMessage || mongoose.model('RoomMessage', roomMessageSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -1561,6 +1573,99 @@ app.post('/api/cp/bless', writeLimiter, requireAuth, async (req, res) => {
       return { targetUid, cpBlessings: nextBless, bond };
     });
     res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ROOM CHAT MESSAGES — server canonical write, Firestore is realtime mirror
+// ---------------------------------------------------------------------------
+function roomMessageId() {
+  return crypto.randomBytes(12).toString('hex');
+}
+function roomMessagePublic(doc, extra = {}) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  return { ...o, ...extra, createdAt: o.createdAt instanceof Date ? o.createdAt.toISOString() : (o.createdAt || new Date().toISOString()) };
+}
+app.post('/api/rooms/:roomId/messages', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const b = req.body || {};
+    const text = String(b.text || '');
+    if (!text || text.length > 2000) return res.status(400).json({ ok: false, error: 'text must be 1..2000 chars' });
+    const fields = {};
+    for (const [k, v] of Object.entries(b)) {
+      if (['messageId', 'roomId', 'createdAt', '_id', 'updatedAt'].includes(k)) continue;
+      fields[k] = v;
+    }
+    const isSystemReward = b.uid === 'system';
+    if (isSystemReward) {
+      if (b.type !== 'system' || b.roomLevelReward !== true) return res.status(403).json({ ok: false, error: 'only roomLevelReward system messages allowed' });
+      const hostUid = String(b.hostUid || '').trim();
+      const room = await RoomState.findOne({ roomId }).lean();
+      if (!hostUid || !room || room.hostUid !== hostUid) return res.status(403).json({ ok: false, error: 'hostUid does not match room host' });
+      fields.uid = 'system';
+    } else {
+      fields.uid = req.user.uid;
+    }
+    fields.type = String(fields.type || 'text');
+    fields.name = String(fields.name || '');
+    const messageId = roomMessageId();
+    const now = new Date();
+    const doc = new RoomMessage({ ...fields, messageId, roomId, createdAt: now });
+    await doc.save();
+    const out = roomMessagePublic(doc, { messageId, roomId });
+    res.json({ ok: true, id: messageId, message: out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.patch('/api/rooms/:roomId/messages/:messageId', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    const messageId = String(req.params.messageId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    if (!messageId || messageId.length > 200 || /[\x00-\x1f\x7f]/.test(messageId)) return res.status(400).json({ ok: false, error: 'invalid messageId' });
+    const b = req.body || {};
+    const room = await RoomState.findOne({ roomId }).lean();
+    const me = req.user.uid;
+    const isHost = !!(room && room.hostUid && room.hostUid === me) || isAdminUid(me);
+    const patch = (b.patch && typeof b.patch === 'object') ? b.patch : {};
+    const addToSet = (b.addToSet && typeof b.addToSet === 'object') ? b.addToSet : {};
+    for (const k of Object.keys(patch)) if (['messageId', 'roomId', 'createdAt', '_id', 'uid'].includes(k)) delete patch[k];
+    for (const k of Object.keys(addToSet)) if (!['welcomed_by'].includes(k)) delete addToSet[k];
+    const nonWelcomeKeys = Object.keys(patch).filter((k) => k !== 'welcomed_by');
+    if (!isHost && (nonWelcomeKeys.length || Object.keys(addToSet).length)) {
+      // Non-host users may only add themselves to welcomed_by (legacy welcome acknowledgement).
+      const onlyWelcome = nonWelcomeKeys.length === 0 && Object.keys(addToSet).every((k) => k === 'welcomed_by');
+      if (!onlyWelcome) return res.status(403).json({ ok: false, error: 'forbidden' });
+      if (Array.isArray(addToSet.welcomed_by) && addToSet.welcomed_by.some((x) => String(x) !== me)) return res.status(403).json({ ok: false, error: 'can only add yourself to welcomed_by' });
+      if (Array.isArray(patch.welcomed_by) && patch.welcomed_by.some((x) => String(x) !== me)) return res.status(403).json({ ok: false, error: 'can only add yourself to welcomed_by' });
+    }
+    if (isHost && !Object.keys(patch).length && !Object.keys(addToSet).length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    let doc = await RoomMessage.findOne({ messageId });
+    if (!doc) {
+      doc = new RoomMessage({ messageId, roomId, uid: '', createdAt: new Date() });
+    }
+    const current = doc.toObject();
+    const setFields = { ...patch };
+    for (const [k, vals] of Object.entries(addToSet)) {
+      const arr = Array.isArray(vals) ? vals.map(String) : [String(vals)];
+      const old = Array.isArray(current[k]) ? current[k].map(String) : [];
+      setFields[k] = Array.from(new Set([...old, ...arr]));
+    }
+    doc.set({ ...setFields, updatedAt: new Date() });
+    await doc.save();
+    const out = roomMessagePublic(doc);
+    // Return only changed fields + arrays for the Firestore mirror.
+    const changed = {};
+    for (const k of Object.keys(setFields)) changed[k] = out[k];
+    res.json({ ok: true, id: messageId, roomId, fields: changed, message: out });
   } catch (err) {
     respondError(res, err);
   }
