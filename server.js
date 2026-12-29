@@ -1941,7 +1941,7 @@ app.post('/api/rooms/:roomId/end', writeLimiter, requireAuth, async (req, res) =
       const room = await loadRoomDoc(roomId, session);
       const role = roomRoleInfo(room, me);
       if (!role.host) throw httpError(403, 'sirf room owner end kar sakta hai');
-      const updates = { seats: {}, muted: {}, admins: {}, invites: {}, seatFx: {}, announcement: '', updatedAt: now };
+      const updates = { seats: {}, muted: {}, admins: {}, invites: {}, seatFx: {}, announcement: '', listeners: 0, updatedAt: now };
       await Room.updateOne({ roomId }, { $set: updates }, { session });
       let rs = await RoomState.findOne({ roomId }).session(session);
       if (!rs) rs = new RoomState({ roomId, hostUid: String(room.hostId || ''), giftCoins: 0, giftCount: 0, grantedLevel: 1 });
