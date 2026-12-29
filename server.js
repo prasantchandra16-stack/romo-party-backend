@@ -1903,6 +1903,50 @@ app.post('/api/inbox/:uid/messages', writeLimiter, requireAuth, async (req, res)
   }
 });
 
+app.patch('/api/inbox/:uid/messages/:messageId', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const ownerUid = String(req.params.uid || '').trim();
+    const messageId = String(req.params.messageId || '').trim();
+    if (!ownerUid || ownerUid.length > 200 || /[\x00-\x1f\x7f]/.test(ownerUid)) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    if (!messageId || messageId.length > 200 || /[\x00-\x1f\x7f]/.test(messageId)) return res.status(400).json({ ok: false, error: 'invalid messageId' });
+    if (ownerUid !== req.user.uid) return res.status(403).json({ ok: false, error: 'can only update own inbox' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const fields = {};
+    for (const [k, v] of Object.entries(b)) {
+      if (['messageId', 'id', 'ownerUid', 'inboxKey', '_id', '__v', 'createdAt', 'fromUid', 'updatedAt'].includes(k)) continue;
+      if (v === undefined) continue;
+      fields[k] = v;
+    }
+    if (!Object.keys(fields).length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    if (typeof fields.text === 'string' && fields.text.length > 4000) return res.status(400).json({ ok: false, error: 'text too long' });
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      let doc = await InboxMessage.findOne({ ownerUid, messageId }).session(session);
+      if (!doc) {
+        // Legacy Firestore-only card: create the server record on first write.
+        const rawFrom = String(b.fromUid || '').trim();
+        const createdAt = chatDate(b.createdAt) || now;
+        doc = new InboxMessage({
+          inboxKey: `${ownerUid}::${messageId}`,
+          ownerUid,
+          messageId,
+          fromUid: rawFrom || me,
+          createdAt,
+        });
+      }
+      doc.set({ ...fields, updatedAt: now });
+      await doc.save({ session });
+      return doc;
+    });
+    const message = inboxMessagePublic(out);
+    res.json({ ok: true, id: messageId, message, fields: inboxMirrorFields(message) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 app.put('/api/inbox/:uid/messages/:messageId', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
