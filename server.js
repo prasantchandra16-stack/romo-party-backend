@@ -291,6 +291,33 @@ const roomMessageSchema = new mongoose.Schema(
 );
 roomMessageSchema.index({ roomId: 1, createdAt: -1 });
 
+const cpProposalSchema = new mongoose.Schema(
+  {
+    proposalId: { type: String, required: true, unique: true, index: true },
+    fromUid: { type: String, index: true },
+    toUid: { type: String, index: true },
+    status: { type: String, default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, default: null },
+    bondId: { type: String, default: '' },
+  },
+  { collection: 'cp_proposals', strict: false, minimize: false }
+);
+const cpBondSchema = new mongoose.Schema(
+  {
+    bondId: { type: String, required: true, unique: true, index: true },
+    userA: { type: String, index: true },
+    userB: { type: String, index: true },
+    cpLevel: { type: Number, default: 1 },
+    cpExp: { type: Number, default: 0 },
+    blessingsCount: { type: Number, default: 0 },
+    cpHidden: { type: Boolean, default: false },
+    loveTreeWateredBy: { type: mongoose.Schema.Types.Mixed, default: {} },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'cp_bonds', strict: false, minimize: false }
+);
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
 const StoreItem = mongoose.models.StoreItem || mongoose.model('StoreItem', storeItemSchema);
@@ -302,6 +329,8 @@ const ProfileVisit = mongoose.models.ProfileVisit || mongoose.model('ProfileVisi
 const ChatCounter = mongoose.models.ChatCounter || mongoose.model('ChatCounter', chatCounterSchema);
 const CpBondCounter = mongoose.models.CpBondCounter || mongoose.model('CpBondCounter', cpBondCounterSchema);
 const RoomMessage = mongoose.models.RoomMessage || mongoose.model('RoomMessage', roomMessageSchema);
+const CpProposal = mongoose.models.CpProposal || mongoose.model('CpProposal', cpProposalSchema);
+const CpBond = mongoose.models.CpBond || mongoose.model('CpBond', cpBondSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -1538,6 +1567,11 @@ app.post('/api/cp/water', writeLimiter, requireAuth, async (req, res) => {
         watered[me] = now;
         bc.set({ cpExp: (Number(bc.cpExp) || 0) + 50, loveTreeWateredBy: watered, updatedAt: now });
         await bc.save({ session });
+        const fullBond = await CpBond.findOne({ bondId }).session(session);
+        if (fullBond) {
+          fullBond.set({ cpExp: bc.cpExp, loveTreeWateredBy: bc.loveTreeWateredBy || {}, updatedAt: now });
+          await fullBond.save({ session });
+        }
         bond = { bondId, cpExp: bc.cpExp, blessingsCount: Number(bc.blessingsCount) || 0, loveTreeWateredBy: bc.loveTreeWateredBy || {} };
       }
       return { targetUid, fields: { cpExp: fields.cpExp, cpLastWater: now.toISOString() }, bond };
@@ -1568,11 +1602,232 @@ app.post('/api/cp/bless', writeLimiter, requireAuth, async (req, res) => {
         if (!bc) bc = new CpBondCounter({ bondId, cpExp: 0, blessingsCount: 0, loveTreeWateredBy: {} });
         bc.set({ blessingsCount: (Number(bc.blessingsCount) || 0) + 1, updatedAt: now });
         await bc.save({ session });
+        const fullBond = await CpBond.findOne({ bondId }).session(session);
+        if (fullBond) {
+          fullBond.set({ blessingsCount: bc.blessingsCount, updatedAt: now });
+          await fullBond.save({ session });
+        }
         bond = { bondId, cpExp: Number(bc.cpExp) || 0, blessingsCount: bc.blessingsCount, loveTreeWateredBy: bc.loveTreeWateredBy || {} };
       }
       return { targetUid, cpBlessings: nextBless, bond };
     });
     res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// CP PROPOSALS / BONDS — server canonical relationship state
+// ---------------------------------------------------------------------------
+function cpDate(v) {
+  if (!v) return null;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function cpPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = { ...o };
+  for (const k of ['createdAt', 'expiresAt', 'cpSince', 'cpCooldownUntil', 'updatedAt']) {
+    if (out[k] instanceof Date) out[k] = out[k].toISOString();
+  }
+  return out;
+}
+function cpUserLinkFields(user, partner, bondId, now, cooldown = null) {
+  return {
+    cpBondId: bondId,
+    cpPartnerId: String((partner && partner.uid) || ''),
+    cpUid: String((partner && partner.uid) || ''),
+    cpName: String((partner && partner.name) || 'Partner'),
+    cpLevel: 1,
+    cpExp: 0,
+    cpSince: now,
+    cpCooldownUntil: cooldown,
+  };
+}
+
+app.post('/api/cp/proposals', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const toUid = String(b.toUid || '').trim();
+    if (!toUid) return res.status(400).json({ ok: false, error: 'toUid is required' });
+    if (toUid === me) return res.status(400).json({ ok: false, error: 'Apne aap ko proposal nahi bhej sakte' });
+    const out = await runTx(async (session) => {
+      const myDoc = await User.findOne({ uid: me }).session(session);
+      const toDoc = await User.findOne({ uid: toUid }).session(session);
+      if (!myDoc || !toDoc) throw httpError(404, 'user not found');
+      if (String(myDoc.cpBondId || '') || String(myDoc.cpUid || '')) return { error: { status: 409, message: 'Aapka CP pehle se bana hua hai.' } };
+      if (String(toDoc.cpBondId || '') || String(toDoc.cpUid || '')) return { error: { status: 409, message: 'Yeh user pehle se CP mein hai.' } };
+      const now = new Date();
+      const cd = cpDate(myDoc.cpCooldownUntil);
+      if (cd && cd.getTime() > now.getTime()) {
+        const ms = cd.getTime() - now.getTime();
+        const h = Math.floor(ms / 3600000);
+        const m = Math.floor(ms / 60000) % 60;
+        return { error: { status: 409, message: `Cooldown: ${h}h ${m}m baad try karein` } };
+      }
+      const dup = await CpProposal.findOne({ fromUid: me, toUid, status: 'pending', expiresAt: { $gt: now } }).session(session);
+      if (dup) return { error: { status: 409, message: 'Aap pehle se ek proposal bhej chuke hain.' } };
+      const proposalId = crypto.randomBytes(12).toString('hex');
+      const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      const proposal = new CpProposal({
+        proposalId, fromUid: me, toUid,
+        fromName: String(myDoc.name || req.user.name || 'User'),
+        toName: String(b.toName || toDoc.name || 'User'),
+        ringId: String(b.ringId || ''), ringName: String(b.ringName || ''),
+        ringIconUrl: String(b.ringIconUrl || ''), message: String(b.message || ''),
+        status: 'pending', createdAt: now, expiresAt,
+      });
+      await proposal.save({ session });
+      return { proposal: cpPublic(proposal) };
+    });
+    if (out.error) return res.status(out.error.status).json({ ok: false, error: out.error.message });
+    res.json({ ok: true, id: out.proposal.proposalId, proposal: out.proposal });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/proposals/:id/accept', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const proposalId = String(req.params.id || '').trim();
+    const out = await runTx(async (session) => {
+      const p = await CpProposal.findOne({ proposalId }).session(session);
+      if (!p) throw httpError(404, 'proposal missing');
+      if (p.toUid !== me) return { error: { status: 403, message: 'not_target' } };
+      if (p.status !== 'pending') return { error: { status: 409, message: 'Proposal already processed.' } };
+      const now = new Date();
+      const exp = cpDate(p.expiresAt);
+      if (exp && exp.getTime() < now.getTime()) {
+        p.status = 'expired';
+        await p.save({ session });
+        return { error: { status: 409, message: 'Proposal expire ho gaya (24h).' } };
+      }
+      const a = await User.findOne({ uid: p.fromUid }).session(session);
+      const b = await User.findOne({ uid: me }).session(session);
+      if (!a || !b) throw httpError(404, 'user not found');
+      if (String(a.cpBondId || '') || String(a.cpUid || '')) return { error: { status: 409, message: 'Yeh user ab pehle se CP mein hai.' } };
+      if (String(b.cpBondId || '') || String(b.cpUid || '')) return { error: { status: 409, message: 'Aapka CP pehle se bana hua hai.' } };
+      const bondId = crypto.randomBytes(12).toString('hex');
+      const bond = new CpBond({
+        bondId, userA: a.uid, userB: b.uid,
+        ringId: String(p.ringId || ''), ringName: String(p.ringName || ''),
+        cpLevel: 1, cpExp: 0, blessingsCount: 0, cpHidden: false, loveTreeWateredBy: {}, createdAt: now,
+      });
+      await bond.save({ session });
+      const counter = new CpBondCounter({ bondId, cpExp: 0, blessingsCount: 0, loveTreeWateredBy: {}, createdAt: now, updatedAt: now });
+      await counter.save({ session });
+      const fieldsA = cpUserLinkFields(a, b, bondId, now, null);
+      const fieldsB = cpUserLinkFields(b, a, bondId, now, null);
+      a.set(fieldsA);
+      b.set(fieldsB);
+      await a.save({ session });
+      await b.save({ session });
+      p.status = 'accepted';
+      p.bondId = bondId;
+      await p.save({ session });
+      return {
+        proposal: cpPublic(p), bond: cpPublic(bond),
+        users: [{ uid: a.uid, fields: fieldsA }, { uid: b.uid, fields: fieldsB }],
+      };
+    });
+    if (out.error) return res.status(out.error.status).json({ ok: false, error: out.error.message });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/proposals/:id/reject', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const proposalId = String(req.params.id || '').trim();
+    const out = await runTx(async (session) => {
+      const p = await CpProposal.findOne({ proposalId }).session(session);
+      if (!p) throw httpError(404, 'proposal missing');
+      if (p.toUid !== me) throw httpError(403, 'forbidden');
+      if (p.status === 'pending') {
+        p.status = 'rejected';
+        await p.save({ session });
+      }
+      return { proposal: cpPublic(p) };
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/expire', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const now = new Date();
+    const stale = await CpProposal.find({ toUid: me, status: 'pending', expiresAt: { $lt: now } }).limit(100);
+    const proposals = [];
+    for (const p of stale) {
+      p.status = 'expired';
+      await p.save();
+      proposals.push(cpPublic(p));
+    }
+    res.json({ ok: true, count: proposals.length, proposals });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/break', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const out = await runTx(async (session) => {
+      const mine = await User.findOne({ uid: me }).session(session);
+      if (!mine) throw httpError(404, 'user not found');
+      const partnerUid = String(mine.cpPartnerId || mine.cpUid || b.partnerUid || '').trim();
+      const bondId = String(mine.cpBondId || '').trim();
+      const partner = partnerUid ? await User.findOne({ uid: partnerUid }).session(session) : null;
+      if (!partner && !bondId) return { error: { status: 400, message: 'Koi CP bond nahi mila' } };
+      const now = new Date();
+      const cooldown = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      const clearFields = { cpBondId: '', cpPartnerId: '', cpUid: '', cpName: '', cpLevel: 0, cpExp: 0, cpSince: null, cpCooldownUntil: cooldown };
+      mine.set(clearFields);
+      await mine.save({ session });
+      const users = [{ uid: mine.uid, fields: clearFields }];
+      if (partner) {
+        partner.set({ cpBondId: '', cpPartnerId: '', cpUid: '', cpName: '', cpLevel: 0, cpExp: 0, cpSince: null, cpCooldownUntil: cooldown });
+        await partner.save({ session });
+        users.push({ uid: partner.uid, fields: { cpBondId: '', cpPartnerId: '', cpUid: '', cpName: '', cpLevel: 0, cpExp: 0, cpSince: null, cpCooldownUntil: cooldown } });
+      }
+      let deletedBond = false;
+      if (bondId) {
+        const resBond = await CpBond.deleteOne({ bondId }).session(session);
+        deletedBond = !!(resBond && resBond.deletedCount);
+        await CpBondCounter.deleteOne({ bondId }).session(session);
+      }
+      return { bondId, deletedBond, users };
+    });
+    if (out.error) return res.status(out.error.status).json({ ok: false, error: out.error.message });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/hide', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const u = await User.findOne({ uid: req.user.uid });
+    if (!u) return res.status(404).json({ ok: false, error: 'user not found' });
+    const hidden = (req.body || {}).hidden !== false;
+    u.set({ cpHidden: hidden });
+    await u.save();
+    res.json({ ok: true, fields: { cpHidden: hidden } });
   } catch (err) {
     respondError(res, err);
   }
@@ -2570,6 +2825,48 @@ app.post('/api/admin/cp-bonds/import', requireAdmin, async (req, res) => {
       await CpBondCounter.findOneAndUpdate(
         { bondId },
         { $set: set, $setOnInsert: { bondId, createdAt: new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      if (raw.userA || raw.userB) {
+        const bondSet = { ...raw };
+        delete bondSet._id; delete bondSet.id; delete bondSet.bondId; delete bondSet.__v;
+        for (const dk of ['createdAt', 'updatedAt']) {
+          if (bondSet[dk] !== undefined) { const d = cpDate(bondSet[dk]); if (d) bondSet[dk] = d; }
+        }
+        bondSet.updatedAt = new Date();
+        await CpBond.findOneAndUpdate(
+          { bondId },
+          { $set: bondSet, $setOnInsert: { bondId, createdAt: new Date() } },
+          { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+        );
+      }
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/cp-proposals/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).proposals) ? req.body.proposals : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'proposals[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 proposals per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const proposalId = String(raw.proposalId || raw.id || '').trim();
+      if (!proposalId) continue;
+      const set = { ...raw };
+      delete set._id; delete set.id; delete set.proposalId; delete set.__v;
+      for (const dk of ['createdAt', 'expiresAt']) {
+        if (set[dk] !== undefined) { const d = cpDate(set[dk]); if (d) set[dk] = d; }
+      }
+      await CpProposal.findOneAndUpdate(
+        { proposalId },
+        { $set: set, $setOnInsert: { proposalId, createdAt: new Date() } },
         { upsert: true, setDefaultsOnInsert: true, runValidators: false }
       );
       updated++;
