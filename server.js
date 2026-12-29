@@ -328,6 +328,49 @@ const cpRequestSchema = new mongoose.Schema(
   },
   { collection: 'cp_requests', strict: false, minimize: false }
 );
+const chatSchema = new mongoose.Schema(
+  {
+    chatId: { type: String, required: true, unique: true, index: true },
+    members: { type: [String], default: [], index: true },
+  },
+  { collection: 'chats', strict: false, minimize: false }
+);
+const chatMessageSchema = new mongoose.Schema(
+  {
+    messageKey: { type: String, required: true, unique: true, index: true },
+    messageId: { type: String, required: true, index: true },
+    chatId: { type: String, required: true, index: true },
+    from: { type: String, index: true },
+    text: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'chat_messages', strict: false, minimize: false }
+);
+chatMessageSchema.index({ chatId: 1, createdAt: -1 });
+const inboxMessageSchema = new mongoose.Schema(
+  {
+    inboxKey: { type: String, required: true, unique: true, index: true },
+    ownerUid: { type: String, required: true, index: true },
+    messageId: { type: String, required: true, index: true },
+    fromUid: { type: String, index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'inbox_messages', strict: false, minimize: false }
+);
+inboxMessageSchema.index({ ownerUid: 1, messageId: 1 }, { unique: true });
+const blockedUserSchema = new mongoose.Schema(
+  {
+    blockKey: { type: String, required: true, unique: true, index: true },
+    ownerUid: { type: String, required: true, index: true },
+    targetUid: { type: String, required: true, index: true },
+    uid: { type: String, default: '' },
+    name: { type: String, default: '' },
+    avatar: { type: String, default: '' },
+    blockedAt: { type: Date, default: Date.now },
+  },
+  { collection: 'blocked_users', strict: false, minimize: false }
+);
+
 const cpPairSchema = new mongoose.Schema(
   {
     pairId: { type: String, required: true, unique: true, index: true },
@@ -353,6 +396,10 @@ const CpProposal = mongoose.models.CpProposal || mongoose.model('CpProposal', cp
 const CpBond = mongoose.models.CpBond || mongoose.model('CpBond', cpBondSchema);
 const CpRequest = mongoose.models.CpRequest || mongoose.model('CpRequest', cpRequestSchema);
 const CpPair = mongoose.models.CpPair || mongoose.model('CpPair', cpPairSchema);
+const Chat = mongoose.models.Chat || mongoose.model('Chat', chatSchema);
+const ChatMessage = mongoose.models.ChatMessage || mongoose.model('ChatMessage', chatMessageSchema);
+const InboxMessage = mongoose.models.InboxMessage || mongoose.model('InboxMessage', inboxMessageSchema);
+const BlockedUser = mongoose.models.BlockedUser || mongoose.model('BlockedUser', blockedUserSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -1529,6 +1576,390 @@ app.post('/api/social/visit', writeLimiter, requireAuth, async (req, res) => {
   }
 });
 
+app.post('/api/social/block', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const targetUid = String(b.targetUid || '').trim();
+    if (!targetUid || targetUid === me) return res.status(400).json({ ok: false, error: 'invalid targetUid' });
+    const pair = [me, targetUid].sort();
+    const chatId = pair.join('_');
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const meUser = await User.findOne({ uid: me }).session(session);
+      if (!meUser) throw httpError(404, 'user not found');
+      const target = await User.findOne({ uid: targetUid }).session(session);
+      const blocked = Array.isArray(meUser.blocked) ? meUser.blocked.map(String) : [];
+      if (!blocked.includes(targetUid)) {
+        blocked.push(targetUid);
+        meUser.set({ blocked, updatedAt: now });
+        await meUser.save({ session });
+      }
+      const blockKey = `${me}::${targetUid}`;
+      let bu = await BlockedUser.findOne({ blockKey }).session(session);
+      if (!bu) bu = new BlockedUser({ blockKey, ownerUid: me, targetUid, blockedAt: now });
+      bu.set({
+        uid: targetUid,
+        name: String(b.name || (target && target.name) || ''),
+        avatar: String(b.avatar || (target && (target.avatar || target.photoUrl)) || ''),
+        updatedAt: now,
+      });
+      await bu.save({ session });
+      let chat = await Chat.findOne({ chatId }).session(session);
+      if (!chat) chat = new Chat({ chatId, members: pair, createdAt: now });
+      chat.set({ members: pair, [`blocked_${me}`]: true, updatedAt: now });
+      await chat.save({ session });
+      return { record: blockedRecordPublic(bu), userFields: { blocked }, chat: chatPublic(chat) };
+    });
+    res.json({
+      ok: true,
+      blocked: true,
+      id: `${me}::${targetUid}`,
+      record: out.record,
+      fields: out.record,
+      userFields: out.userFields,
+      chatId,
+      chat: out.chat,
+      chatFields: chatMirrorFields(out.chat),
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/social/unblock', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const targetUid = String(b.targetUid || '').trim();
+    if (!targetUid || targetUid === me) return res.status(400).json({ ok: false, error: 'invalid targetUid' });
+    const pair = [me, targetUid].sort();
+    const chatId = pair.join('_');
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const meUser = await User.findOne({ uid: me }).session(session);
+      if (!meUser) throw httpError(404, 'user not found');
+      const before = Array.isArray(meUser.blocked) ? meUser.blocked.map(String) : [];
+      const blocked = before.filter((x) => x !== targetUid);
+      if (blocked.length !== before.length) {
+        meUser.set({ blocked, updatedAt: now });
+        await meUser.save({ session });
+      }
+      const del = await BlockedUser.deleteOne({ blockKey: `${me}::${targetUid}` }).session(session);
+      let chat = await Chat.findOne({ chatId }).session(session);
+      if (chat) {
+        await Chat.updateOne(
+          { chatId },
+          { $unset: { [`blocked_${me}`]: 1 }, $set: { updatedAt: now } },
+          { session }
+        );
+        chat = await Chat.findOne({ chatId }).session(session);
+      }
+      return { blocked, removed: (del && del.deletedCount) || 0, chat: chat ? chatPublic(chat) : null };
+    });
+    res.json({
+      ok: true,
+      blocked: false,
+      removed: out.removed > 0,
+      userFields: { blocked: out.blocked },
+      chatId,
+      chat: out.chat,
+      chatFields: out.chat ? chatMirrorFields(out.chat) : null,
+      deleted: [`blocked_${me}`],
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/chats/:chatId/state', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const chatId = String(req.params.chatId || '').trim();
+    if (!chatId || chatId.length > 200 || /[\x00-\x1f\x7f]/.test(chatId)) return res.status(400).json({ ok: false, error: 'invalid chatId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const set = (b.set && typeof b.set === 'object' && !Array.isArray(b.set)) ? b.set : {};
+    const deletes = Array.isArray(b.delete) ? b.delete.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    const updates = {};
+    const ownPrefixes = ['is_stranger_', 'read_', 'muted_', 'cleared_at_', 'blocked_'];
+    let membersFromSet = null;
+    for (const [k, raw] of Object.entries(set)) {
+      if (k === 'members') {
+        if (!Array.isArray(raw) || raw.length !== 2) return res.status(400).json({ ok: false, error: 'members must be [me, other]' });
+        const mem = raw.map((x) => String(x || '').trim());
+        if (mem.some((x) => !x) || mem[0] === mem[1]) return res.status(400).json({ ok: false, error: 'invalid members' });
+        if (!mem.includes(me)) return res.status(403).json({ ok: false, error: 'not a chat member' });
+        if ([...mem].sort().join('_') !== chatId) return res.status(400).json({ ok: false, error: 'members do not match chatId' });
+        membersFromSet = mem;
+        updates.members = mem;
+      } else if (k === 'lastMessage') {
+        if (typeof raw !== 'string' || raw.length > 2000) return res.status(400).json({ ok: false, error: 'lastMessage must be <= 2000 chars' });
+        updates.lastMessage = raw;
+      } else if (k === 'last_from') {
+        if (String(raw || '') !== me) return res.status(403).json({ ok: false, error: 'last_from must be self' });
+        updates.last_from = me;
+      } else if (k === 'lastAt' || k === 'accepted_at') {
+        const d = chatDate(raw);
+        if (!d) return res.status(400).json({ ok: false, error: `invalid ${k}` });
+        updates[k] = d;
+      } else if (k.startsWith('is_stranger_')) {
+        if (k.slice('is_stranger_'.length) !== me) return res.status(403).json({ ok: false, error: 'can only update own stranger flag' });
+        if (typeof raw !== 'boolean') return res.status(400).json({ ok: false, error: `${k} must be boolean` });
+        updates[k] = raw;
+      } else if (k.startsWith('read_') || k.startsWith('cleared_at_')) {
+        const prefix = k.startsWith('read_') ? 'read_' : 'cleared_at_';
+        if (k.slice(prefix.length) !== me) return res.status(403).json({ ok: false, error: 'can only update own read state' });
+        const d = chatDate(raw);
+        if (!d) return res.status(400).json({ ok: false, error: `invalid ${k}` });
+        updates[k] = d;
+      } else if (k.startsWith('muted_') || k.startsWith('blocked_')) {
+        const prefix = k.startsWith('muted_') ? 'muted_' : 'blocked_';
+        if (k.slice(prefix.length) !== me) return res.status(403).json({ ok: false, error: 'can only update own flags' });
+        if (typeof raw !== 'boolean') return res.status(400).json({ ok: false, error: `${k} must be boolean` });
+        updates[k] = raw;
+      } else {
+        return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+      }
+    }
+    if (deletes.length) {
+      for (const k of deletes) {
+        const prefix = ownPrefixes.find((p) => k.startsWith(p));
+        if (!prefix) return res.status(400).json({ ok: false, error: `delete not allowed: ${k}` });
+        if (k.slice(prefix.length) !== me) return res.status(403).json({ ok: false, error: 'can only delete own fields' });
+      }
+      if (deletes.includes('members')) return res.status(400).json({ ok: false, error: 'members cannot be deleted' });
+    }
+    if (!Object.keys(updates).length && !deletes.length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const chat = await Chat.findOne({ chatId }).session(session);
+      let derivedMembers = null;
+      if (chat) {
+        const existingMembers = Array.isArray(chat.members) ? chat.members.map(String) : [];
+        if (!existingMembers.includes(me)) throw httpError(403, 'not a chat member');
+        if (membersFromSet) {
+          const same = existingMembers.length === membersFromSet.length && existingMembers.every((x) => membersFromSet.includes(x));
+          if (!same) throw httpError(400, 'members cannot be changed');
+        }
+      } else {
+        if (membersFromSet) derivedMembers = membersFromSet;
+        else {
+          const parts = chatId.split('_').filter(Boolean);
+          if (parts.length === 2 && parts.includes(me) && parts[0] !== parts[1] && [...parts].sort().join('_') === chatId) derivedMembers = parts;
+          else throw httpError(404, 'chat not found; members required');
+        }
+      }
+      const setFields = { ...updates, updatedAt: now };
+      const onInsert = { chatId, createdAt: now };
+      if (!setFields.members) onInsert.members = derivedMembers || (chat.members || []).map(String);
+      const update = { $set: setFields, $setOnInsert: onInsert };
+      if (deletes.length) update.$unset = Object.fromEntries(deletes.map((k) => [k, 1]));
+      await Chat.updateOne({ chatId }, update, { session, upsert: true, setDefaultsOnInsert: true, runValidators: false });
+      const saved = await Chat.findOne({ chatId }).session(session).lean();
+      return { saved, now };
+    });
+    const fields = {};
+    for (const k of Object.keys(updates)) {
+      const v = out.saved[k];
+      fields[k] = v instanceof Date ? v.toISOString() : v;
+    }
+    fields.updatedAt = out.now.toISOString();
+    res.json({ ok: true, chatId, chat: chatPublic(out.saved), fields, deleted: deletes });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/chats/:chatId/messages', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const chatId = String(req.params.chatId || '').trim();
+    const me = req.user.uid;
+    const b = req.body || {};
+    const toUid = String(b.toUid || '').trim();
+    const text = String(b.text || '');
+    if (!chatId || chatId.length > 200 || /[\x00-\x1f\x7f]/.test(chatId)) return res.status(400).json({ ok: false, error: 'invalid chatId' });
+    if (!toUid || toUid === me) return res.status(400).json({ ok: false, error: 'valid toUid is required' });
+    const pair = [me, toUid].sort();
+    if (pair.join('_') !== chatId) return res.status(400).json({ ok: false, error: 'chatId does not match members' });
+    if (!text || text.length > 2000) return res.status(400).json({ ok: false, error: 'text must be 1..2000 chars' });
+    const vipLevelRaw = b.vip_level;
+    const vipLevel = Number.isFinite(Number(vipLevelRaw)) ? Math.max(0, Math.trunc(Number(vipLevelRaw))) : 0;
+    const messageId = chatMessageId();
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const target = await User.findOne({ uid: toUid }).session(session);
+      if (target && Array.isArray(target.blocked) && target.blocked.map(String).includes(me)) {
+        throw httpError(403, 'User ne messages restrict kiye hain');
+      }
+      let chat = await Chat.findOne({ chatId }).session(session);
+      let counter = await ChatCounter.findOne({ chatId }).session(session);
+      if (chat) {
+        const members = Array.isArray(chat.members) ? chat.members.map(String) : [];
+        if (!members.includes(me) || !members.includes(toUid)) throw httpError(403, 'not a chat member');
+        if (chat[`blocked_${toUid}`] === true) throw httpError(403, 'Aap ko block kar diya gaya hai');
+        if (chat[`blocked_${me}`] === true) throw httpError(403, 'Aapne is user ko block kiya hua hai');
+      }
+      if (!chat) chat = new Chat({ chatId, members: pair, createdAt: now });
+      const following = target && Array.isArray(target.following) ? target.following.map(String) : [];
+      const isStrangerTo = !(following.includes(me) || chat[`is_stranger_${toUid}`] === false);
+      const mutedTo = chat[`muted_${toUid}`] === true;
+      const curUnreadTo = Math.max(
+        Number(chat[`unread_${toUid}`]) || 0,
+        counter ? (Number(counter[`unread_${toUid}`]) || 0) : 0
+      );
+      const nextUnreadTo = mutedTo ? curUnreadTo : curUnreadTo + 1;
+      const msg = new ChatMessage({
+        messageKey: `${chatId}::${messageId}`,
+        messageId,
+        chatId,
+        from: me,
+        text,
+        vip_level: vipLevel,
+        createdAt: now,
+      });
+      await msg.save({ session });
+      chat.set({
+        members: pair,
+        lastMessage: text,
+        lastAt: now,
+        last_from: me,
+        [`is_stranger_${me}`]: false,
+        [`is_stranger_${toUid}`]: isStrangerTo,
+        accepted_at: now,
+        [`unread_${me}`]: 0,
+        [`unread_${toUid}`]: nextUnreadTo,
+        updatedAt: now,
+      });
+      await chat.save({ session });
+      if (!counter) counter = new ChatCounter({ chatId, createdAt: now });
+      counter.set({ [`unread_${me}`]: 0, [`unread_${toUid}`]: nextUnreadTo, updatedAt: now });
+      await counter.save({ session });
+      return { message: chatMessagePublic(msg), chat: chatPublic(chat) };
+    });
+    res.json({
+      ok: true,
+      id: messageId,
+      message: out.message,
+      chat: out.chat,
+      fields: chatMirrorFields(out.chat),
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/inbox/:uid/messages', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const ownerUid = String(req.params.uid || '').trim();
+    if (!ownerUid || ownerUid.length > 200 || /[\x00-\x1f\x7f]/.test(ownerUid)) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const self = ownerUid === me;
+    if (!self) {
+      try {
+        const target = await User.findOne({ uid: ownerUid }).lean();
+        if (target && Array.isArray(target.blocked) && target.blocked.map(String).includes(me)) {
+          return res.status(403).json({ ok: false, error: 'User ne messages restrict kiye hain' });
+        }
+      } catch (_) {}
+    }
+    const rawId = String(b.messageId || b.id || '').trim();
+    let messageId = rawId;
+    if (!messageId || messageId.length > 200 || /[\x00-\x1f\x7f]/.test(messageId)) messageId = chatMessageId();
+    if (!self) {
+      const exists = await InboxMessage.findOne({ ownerUid, messageId }).lean();
+      if (exists) return res.status(409).json({ ok: false, error: 'messageId already exists' });
+    }
+    const fields = {};
+    for (const [k, v] of Object.entries(b)) {
+      if (['messageId', 'id', 'ownerUid', 'inboxKey', '_id', '__v', 'createdAt', 'fromUid', 'updatedAt'].includes(k)) continue;
+      if (v === undefined) continue;
+      fields[k] = v;
+    }
+    if (typeof fields.text === 'string' && fields.text.length > 4000) return res.status(400).json({ ok: false, error: 'text too long' });
+    fields.fromUid = me;
+    if (!self && fields.read === undefined) fields.read = false;
+    if (!self) fields.createdAt = new Date();
+    else {
+      const d = chatDate(b.createdAt);
+      fields.createdAt = d || new Date();
+    }
+    const doc = new InboxMessage({
+      inboxKey: `${ownerUid}::${messageId}`,
+      ownerUid,
+      messageId,
+      ...fields,
+    });
+    await doc.save();
+    const message = inboxMessagePublic(doc);
+    res.json({ ok: true, id: messageId, message, fields: inboxMirrorFields(message) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.put('/api/inbox/:uid/messages/:messageId', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const ownerUid = String(req.params.uid || '').trim();
+    const messageId = String(req.params.messageId || '').trim();
+    if (!ownerUid || ownerUid.length > 200 || /[\x00-\x1f\x7f]/.test(ownerUid)) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    if (!messageId || messageId.length > 200 || /[\x00-\x1f\x7f]/.test(messageId)) return res.status(400).json({ ok: false, error: 'invalid messageId' });
+    if (ownerUid !== req.user.uid) return res.status(403).json({ ok: false, error: 'can only upsert own inbox' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const fields = {};
+    for (const [k, v] of Object.entries(b)) {
+      if (['messageId', 'id', 'ownerUid', 'inboxKey', '_id', '__v', 'createdAt', 'fromUid', 'updatedAt'].includes(k)) continue;
+      if (v === undefined) continue;
+      fields[k] = v;
+    }
+    if (typeof fields.text === 'string' && fields.text.length > 4000) return res.status(400).json({ ok: false, error: 'text too long' });
+    fields.fromUid = me;
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      let doc = await InboxMessage.findOne({ ownerUid, messageId }).session(session);
+      const wantedCreatedAt = chatDate(b.createdAt);
+      if (!doc) {
+        doc = new InboxMessage({
+          inboxKey: `${ownerUid}::${messageId}`,
+          ownerUid,
+          messageId,
+          createdAt: wantedCreatedAt || now,
+        });
+      }
+      if (wantedCreatedAt) fields.createdAt = wantedCreatedAt;
+      doc.set({ ...fields, updatedAt: now });
+      await doc.save({ session });
+      return doc;
+    });
+    const message = inboxMessagePublic(out);
+    res.json({ ok: true, id: messageId, message, fields: inboxMirrorFields(message) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/inbox/:uid/messages/:messageId', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const ownerUid = String(req.params.uid || '').trim();
+    const messageId = String(req.params.messageId || '').trim();
+    if (!ownerUid || ownerUid.length > 200 || /[\x00-\x1f\x7f]/.test(ownerUid)) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    if (!messageId || messageId.length > 200 || /[\x00-\x1f\x7f]/.test(messageId)) return res.status(400).json({ ok: false, error: 'invalid messageId' });
+    if (ownerUid !== req.user.uid) return res.status(403).json({ ok: false, error: 'can only delete own inbox' });
+    const del = await InboxMessage.deleteOne({ ownerUid, messageId });
+    res.json({ ok: true, id: messageId, deleted: (del && del.deletedCount) > 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 app.post('/api/chats/:chatId/unread', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
@@ -1561,6 +1992,103 @@ app.post('/api/chats/:chatId/unread', writeLimiter, requireAuth, async (req, res
     respondError(res, err);
   }
 });
+
+function chatMessageId() {
+  return crypto.randomBytes(12).toString('hex');
+}
+function chatDate(v) {
+  if (v === '__now__' || v === '@now' || v === 'now') return new Date();
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v;
+  if (typeof v === 'number') {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  if (typeof v === 'string' && v.trim()) {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  return null;
+}
+function chatIsTimestampKey(k) {
+  return (
+    k === 'lastAt' ||
+    k === 'accepted_at' ||
+    k === 'createdAt' ||
+    k === 'updatedAt' ||
+    k === 'blockedAt' ||
+    k.startsWith('read_') ||
+    k.startsWith('cleared_at_')
+  );
+}
+function chatPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (k === '_id' || k === '__v') continue;
+    out[k] = v instanceof Date ? v.toISOString() : v;
+  }
+  return out;
+}
+function chatMirrorFields(chat) {
+  const out = {};
+  for (const [k, v] of Object.entries(chat || {})) {
+    if (['_id', '__v', 'chatId', 'createdAt', 'updatedAt'].includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+function chatMessagePublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (['_id', '__v', 'messageKey'].includes(k)) continue;
+    out[k] = v instanceof Date ? v.toISOString() : v;
+  }
+  return out;
+}
+function inboxMessagePublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (['_id', '__v', 'inboxKey'].includes(k)) continue;
+    out[k] = v instanceof Date ? v.toISOString() : v;
+  }
+  return out;
+}
+function inboxMirrorFields(message) {
+  const out = {};
+  for (const [k, v] of Object.entries(message || {})) {
+    if (['_id', '__v', 'inboxKey', 'messageId', 'ownerUid', 'updatedAt'].includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+function blockedRecordPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  return {
+    uid: String(o.uid || o.targetUid || ''),
+    targetUid: String(o.targetUid || o.uid || ''),
+    name: String(o.name || ''),
+    avatar: String(o.avatar || ''),
+    blockedAt: o.blockedAt instanceof Date ? o.blockedAt.toISOString() : new Date().toISOString(),
+  };
+}
+function chatImportFields(raw) {
+  const set = { ...raw };
+  for (const k of ['_id', 'id', '__v', 'chatId', 'messageId', 'messageKey', 'inboxKey', 'ownerUid', 'blockKey', 'targetUid']) {
+    delete set[k];
+  }
+  for (const k of Object.keys(set)) {
+    if (chatIsTimestampKey(k)) {
+      const d = cpDate(set[k]);
+      if (d) set[k] = d;
+      else delete set[k];
+    } else if (k.startsWith('unread_')) {
+      set[k] = Number(set[k]) || 0;
+    }
+  }
+  return set;
+}
 
 function cpWaterFields(target, now) {
   return { cpExp: (Number(target.cpExp) || 0) + 50, cpLastWater: now };
@@ -3039,6 +3567,129 @@ app.post('/api/admin/cp-pairs/import', requireAdmin, async (req, res) => {
       await CpPair.findOneAndUpdate(
         { pairId },
         { $set: set, $setOnInsert: { pairId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/chats/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).chats) ? req.body.chats : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'chats[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 chats per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const chatId = String(raw.chatId || raw.id || '').trim();
+      if (!chatId) continue;
+      const set = chatImportFields(raw);
+      delete set.createdAt;
+      const onInsert = { chatId, createdAt: cpDate(raw.createdAt) || new Date() };
+      if (Array.isArray(raw.members)) set.members = raw.members.map(String);
+      else {
+        const parts = chatId.split('_').filter(Boolean);
+        if (parts.length === 2) onInsert.members = parts;
+      }
+      if (!set.members) continue;
+      await Chat.findOneAndUpdate(
+        { chatId },
+        { $set: set, $setOnInsert: onInsert },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/chat-messages/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).messages) ? req.body.messages : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'messages[] required' });
+    if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'max 5000 messages per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const chatId = String(raw.chatId || '').trim();
+      const messageId = String(raw.messageId || raw.id || '').trim();
+      if (!chatId || !messageId) continue;
+      const messageKey = `${chatId}::${messageId}`;
+      const set = chatImportFields(raw);
+      delete set.createdAt;
+      await ChatMessage.findOneAndUpdate(
+        { messageKey },
+        { $set: set, $setOnInsert: { messageKey, chatId, messageId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/inbox-messages/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).messages) ? req.body.messages : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'messages[] required' });
+    if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'max 5000 messages per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const ownerUid = String(raw.ownerUid || raw.toUid || '').trim();
+      const messageId = String(raw.messageId || raw.id || '').trim();
+      if (!ownerUid || !messageId) continue;
+      const inboxKey = `${ownerUid}::${messageId}`;
+      const set = chatImportFields(raw);
+      delete set.createdAt;
+      await InboxMessage.findOneAndUpdate(
+        { inboxKey },
+        { $set: set, $setOnInsert: { inboxKey, ownerUid, messageId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/blocked-users/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).blocked) ? req.body.blocked : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'blocked[] required' });
+    if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'max 5000 records per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const ownerUid = String(raw.ownerUid || '').trim();
+      const targetUid = String(raw.targetUid || raw.uid || '').trim();
+      if (!ownerUid || !targetUid) continue;
+      const blockKey = `${ownerUid}::${targetUid}`;
+      await BlockedUser.findOneAndUpdate(
+        { blockKey },
+        {
+          $set: {
+            uid: targetUid,
+            name: String(raw.name || ''),
+            avatar: String(raw.avatar || ''),
+            blockedAt: cpDate(raw.blockedAt) || new Date(),
+          },
+          $setOnInsert: { blockKey, ownerUid, targetUid },
+        },
         { upsert: true, setDefaultsOnInsert: true, runValidators: false }
       );
       updated++;
