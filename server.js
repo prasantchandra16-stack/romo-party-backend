@@ -2829,8 +2829,8 @@ app.post('/api/admin/cp-bonds/import', requireAdmin, async (req, res) => {
       );
       if (raw.userA || raw.userB) {
         const bondSet = { ...raw };
-        delete bondSet._id; delete bondSet.id; delete bondSet.bondId; delete bondSet.__v;
-        for (const dk of ['createdAt', 'updatedAt']) {
+        delete bondSet._id; delete bondSet.id; delete bondSet.bondId; delete bondSet.__v; delete bondSet.createdAt;
+        for (const dk of ['updatedAt']) {
           if (bondSet[dk] !== undefined) { const d = cpDate(bondSet[dk]); if (d) bondSet[dk] = d; }
         }
         bondSet.updatedAt = new Date();
@@ -2860,8 +2860,8 @@ app.post('/api/admin/cp-proposals/import', requireAdmin, async (req, res) => {
       const proposalId = String(raw.proposalId || raw.id || '').trim();
       if (!proposalId) continue;
       const set = { ...raw };
-      delete set._id; delete set.id; delete set.proposalId; delete set.__v;
-      for (const dk of ['createdAt', 'expiresAt']) {
+      delete set._id; delete set.id; delete set.proposalId; delete set.__v; delete set.createdAt;
+      for (const dk of ['expiresAt']) {
         if (set[dk] !== undefined) { const d = cpDate(set[dk]); if (d) set[dk] = d; }
       }
       await CpProposal.findOneAndUpdate(
