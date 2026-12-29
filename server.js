@@ -1639,7 +1639,7 @@ app.post('/api/rooms/:roomId/seats', writeLimiter, requireAuth, async (req, res)
     const me = req.user.uid;
     const b = req.body || {};
     const action = String(b.action || '');
-    if (!['take', 'leave', 'lock', 'lock_all', 'vip', 'sticker'].includes(action)) return res.status(400).json({ ok: false, error: 'action must be take, leave, lock, lock_all, vip or sticker' });
+    if (!['take', 'leave', 'lock', 'lock_all', 'vip', 'sticker', 'fx_clear'].includes(action)) return res.status(400).json({ ok: false, error: 'action must be take, leave, lock, lock_all, vip, sticker or fx_clear' });
     const out = await runTx(async (session) => {
       const now = new Date();
       const room = await loadRoomDoc(roomId, session);
@@ -1735,6 +1735,19 @@ app.post('/api/rooms/:roomId/seats', writeLimiter, requireAuth, async (req, res)
         const fx = roomMap(room.seatFx);
         fx[me] = { name, dur: 3000, at: now };
         updates.seatFx = fx;
+      } else if (action === 'fx_clear') {
+        const targetUid = String(b.uid || me).trim();
+        if (!targetUid) throw httpError(400, 'uid is required');
+        const fx = roomMap(room.seatFx);
+        const entry = fx[targetUid];
+        if (entry) {
+          const atMs = entry && entry.at ? new Date(entry.at).getTime() : 0;
+          const dur = Number(entry && entry.dur) || 3000;
+          const stale = !atMs || atMs + dur <= now.getTime();
+          if (targetUid !== me && !hostOrAdmin && !stale) throw httpError(403, 'permission nahi hai');
+          delete fx[targetUid];
+          updates.seatFx = fx;
+        }
       }
       const setFields = { ...updates, updatedAt: now };
       await Room.updateOne({ roomId }, { $set: setFields }, { session });
