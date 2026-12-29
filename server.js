@@ -94,7 +94,7 @@ app.use(
     },
   })
 );
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '4mb' }));
 
 // ---------------------------------------------------------------------------
 // Rate limits
@@ -381,6 +381,31 @@ const cpPairSchema = new mongoose.Schema(
   { collection: 'cp_pairs', strict: false, minimize: false }
 );
 
+const roomSchema = new mongoose.Schema(
+  {
+    roomId: { type: String, required: true, unique: true, index: true },
+    hostId: { type: String, default: '', index: true },
+    title: { type: String, default: '' },
+  },
+  { collection: 'rooms', strict: false, minimize: false }
+);
+const roomKickSchema = new mongoose.Schema(
+  {
+    kickKey: { type: String, required: true, unique: true, index: true },
+    roomId: { type: String, required: true, index: true },
+    uid: { type: String, required: true, index: true },
+  },
+  { collection: 'room_kicks', strict: false, minimize: false }
+);
+const roomFollowerSchema = new mongoose.Schema(
+  {
+    followKey: { type: String, required: true, unique: true, index: true },
+    roomId: { type: String, required: true, index: true },
+    uid: { type: String, required: true, index: true },
+  },
+  { collection: 'room_followers', strict: false, minimize: false }
+);
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
 const StoreItem = mongoose.models.StoreItem || mongoose.model('StoreItem', storeItemSchema);
@@ -400,6 +425,9 @@ const Chat = mongoose.models.Chat || mongoose.model('Chat', chatSchema);
 const ChatMessage = mongoose.models.ChatMessage || mongoose.model('ChatMessage', chatMessageSchema);
 const InboxMessage = mongoose.models.InboxMessage || mongoose.model('InboxMessage', inboxMessageSchema);
 const BlockedUser = mongoose.models.BlockedUser || mongoose.model('BlockedUser', blockedUserSchema);
+const Room = mongoose.models.Room || mongoose.model('Room', roomSchema);
+const RoomKick = mongoose.models.RoomKick || mongoose.model('RoomKick', roomKickSchema);
+const RoomFollower = mongoose.models.RoomFollower || mongoose.model('RoomFollower', roomFollowerSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -1449,6 +1477,484 @@ app.post('/api/rank/sync', writeLimiter, requireAuth, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// ROOM STRUCTURE — create, settings, seats, moderation, follow, end
+// ---------------------------------------------------------------------------
+app.post('/api/rooms', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const title = String(b.title || '').trim();
+    if (!title || title.length >= 60) return res.status(400).json({ ok: false, error: 'title must be 1..59 chars' });
+    const tag = roomText(b.tag || 'Chill', 40, 'tag');
+    const theme = roomText(b.theme || 'Sky', 40, 'theme');
+    const country = roomText(b.country || 'India', 40, 'country');
+    const announcement = roomText(b.announcement || '', 2000, 'announcement');
+    const coverUrl = roomImage(b.coverUrl || '', 'coverUrl');
+    const capacity = Math.min(Math.max(Math.trunc(Number(b.capacity) || 10), 1), 30);
+    const locked = b.locked === true;
+    const lockPassword = roomText(b.lockPassword || '', 40, 'lockPassword');
+    const out = await runTx(async (session) => {
+      const existing = await Room.findOne({ hostId: me }).session(session);
+      if (existing) throw httpError(409, 'Aapka room already hai — "My Room" se kholo');
+      const user = await User.findOne({ uid: me }).session(session);
+      const now = new Date();
+      const roomId = roomRandomId();
+      const doc = new Room({
+        roomId,
+        title,
+        tag,
+        hostId: me,
+        hostName: roomText(b.hostName || (user && user.name) || 'Host', 80, 'hostName'),
+        listeners: 1,
+        capacity,
+        seats: {},
+        muted: {},
+        admins: {},
+        invites: {},
+        seatFx: {},
+        announcement,
+        coverUrl,
+        theme,
+        country,
+        locked,
+        lockPassword,
+        enterPermission: 'everyone',
+        official: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await doc.save({ session });
+      let rs = await RoomState.findOne({ roomId }).session(session);
+      if (!rs) {
+        rs = new RoomState({ roomId, hostUid: me, listeners: 1, giftCoins: 0, giftCount: 0, grantedLevel: 1 });
+      } else {
+        rs.set({ hostUid: me, listeners: 1 });
+      }
+      await rs.save({ session });
+      return { doc, now };
+    });
+    const room = roomPublic(out.doc);
+    const fields = {};
+    for (const [k, v] of Object.entries(room)) {
+      if (k === 'roomId') continue;
+      fields[k] = v;
+    }
+    res.json({ ok: true, id: out.doc.roomId, roomId: out.doc.roomId, room, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/rooms/:roomId/state', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const set = b.set && typeof b.set === 'object' && !Array.isArray(b.set) ? b.set : {};
+    const del = Array.isArray(b.delete) ? b.delete.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    const allowedSet = ['title', 'tag', 'capacity', 'announcement', 'coverUrl', 'backgroundUrl', 'theme', 'country', 'enterPermission', 'locked', 'lockPassword', 'nowPlaying', 'hostName'];
+    for (const k of Object.keys(set)) {
+      if (!allowedSet.includes(k)) return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+    }
+    for (const k of del) {
+      if (k !== 'nowPlaying') return res.status(400).json({ ok: false, error: `delete not allowed: ${k}` });
+    }
+    if (!Object.keys(set).length && !del.length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const room = await loadRoomDoc(roomId, session);
+      const role = roomRoleInfo(room, me);
+      if (!role.host && !role.admin) throw httpError(403, 'room host/admin only');
+      const updates = {};
+      for (const [k, raw] of Object.entries(set)) {
+        if (k === 'title') {
+          const v = String(raw || '').trim();
+          if (!v || v.length >= 60) throw httpError(400, 'title must be 1..59 chars');
+          updates.title = v;
+        } else if (k === 'tag' || k === 'theme' || k === 'country' || k === 'enterPermission' || k === 'hostName') {
+          updates[k] = roomText(raw, k === 'hostName' ? 80 : 40, k);
+        } else if (k === 'announcement') {
+          updates.announcement = roomText(raw, 2000, 'announcement');
+        } else if (k === 'coverUrl' || k === 'backgroundUrl') {
+          updates[k] = roomImage(raw, k);
+        } else if (k === 'capacity') {
+          const cap = Math.trunc(Number(raw));
+          if (!Number.isFinite(cap) || cap < 1 || cap > 30) throw httpError(400, 'capacity must be 1..30');
+          updates.capacity = cap;
+        } else if (k === 'locked') {
+          if (typeof raw !== 'boolean') throw httpError(400, 'locked must be boolean');
+          updates.locked = raw;
+        } else if (k === 'lockPassword') {
+          updates.lockPassword = roomText(raw, 40, 'lockPassword');
+        } else if (k === 'nowPlaying') {
+          const np = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+          if (!np) throw httpError(400, 'nowPlaying must be an object');
+          const clean = {};
+          if (np.videoId !== undefined) clean.videoId = String(np.videoId || '').slice(0, 80);
+          if (np.audio !== undefined) clean.audio = np.audio === true;
+          if (np.title !== undefined) clean.title = String(np.title || '').slice(0, 200);
+          if (!clean.videoId && !clean.audio) throw httpError(400, 'nowPlaying requires videoId or audio');
+          const u = await User.findOne({ uid: me }).session(session);
+          clean.addedBy = me;
+          clean.addedName = String(np.addedName || (u && u.name) || '');
+          clean.startedAt = chatDate(np.startedAt) || now;
+          updates.nowPlaying = clean;
+        }
+      }
+      if (updates.capacity !== undefined) {
+        const seats = roomMap(room.seats);
+        let changed = false;
+        const cap = updates.capacity;
+        for (const key of Object.keys(seats)) {
+          const n = Number(key);
+          if (!Number.isFinite(n) || n > cap) {
+            delete seats[key];
+            changed = true;
+          }
+        }
+        if (changed) updates.seats = seats;
+      }
+      if (!Object.keys(updates).length && !del.length) throw httpError(400, 'nothing to update');
+      const setFields = { ...updates, updatedAt: now };
+      const update = { $set: setFields };
+      if (del.length) update.$unset = Object.fromEntries(del.map((k) => [k, 1]));
+      await Room.updateOne({ roomId }, update, { session });
+      const saved = await Room.findOne({ roomId }).session(session).lean();
+      return { saved, keys: [...Object.keys(updates), 'updatedAt'], deleted: del };
+    });
+    res.json({ ok: true, roomId, fields: roomFields(out.saved, out.keys), deleted: out.deleted, room: roomPublic(out.saved) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/rooms/:roomId/seats', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const action = String(b.action || '');
+    if (!['take', 'leave', 'lock', 'lock_all', 'vip', 'sticker'].includes(action)) return res.status(400).json({ ok: false, error: 'action must be take, leave, lock, lock_all, vip or sticker' });
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const room = await loadRoomDoc(roomId, session);
+      const role = roomRoleInfo(room, me);
+      const hostOrAdmin = role.host || role.admin;
+      const capacity = Math.min(Math.max(Math.trunc(Number(room.capacity) || 10), 1), 30);
+      const seats = roomMap(room.seats);
+      let invites = roomMap(room.invites);
+      const updates = {};
+      const extra = {};
+      if (action === 'take') {
+        const sk = roomSeatKey(b.seatKey);
+        if (!sk || sk.n < 1 || sk.n > capacity) throw httpError(400, 'invalid seatKey');
+        const target = seats[sk.key];
+        const targetUid = target && typeof target === 'object' ? String(target.uid || '') : '';
+        if (targetUid && targetUid !== me) throw httpError(409, 'Seat already taken');
+        const perm = String(room.enterPermission || 'everyone');
+        const invitedSeat = Math.trunc(Number(invites[me]) || 0);
+        if (!hostOrAdmin && perm === 'invite' && invitedSeat !== sk.n) {
+          throw httpError(403, 'Sirf invited users mic le sakte hain — owner/admin invite karega');
+        }
+        if (!hostOrAdmin && invites[`lockSeat_${sk.key}`] === true) throw httpError(403, 'Seat is locked');
+        for (const [key, val] of Object.entries(seats)) {
+          if (val && typeof val === 'object' && String(val.uid || '') === me) delete seats[key];
+        }
+        const user = await User.findOne({ uid: me }).session(session);
+        const u = user || {};
+        seats[sk.key] = {
+          uid: me,
+          name: String(u.name || b.name || 'Guest'),
+          gender: String(u.gender || b.gender || ''),
+          avatar: String(u.avatar || u.avatarUrl || u.photoUrl || b.avatar || ''),
+          seat_diamonds: 0,
+          vipLevel: Number(u.vipLevel) || 0,
+        };
+        let inviteConsumed = false;
+        if (invitedSeat === sk.n) {
+          delete invites[me];
+          inviteConsumed = true;
+        }
+        updates.seats = seats;
+        if (inviteConsumed) updates.invites = invites;
+        extra.seatKey = sk.key;
+      } else if (action === 'leave') {
+        let removed = 0;
+        for (const [key, val] of Object.entries(seats)) {
+          if (val && typeof val === 'object' && String(val.uid || '') === me) {
+            delete seats[key];
+            removed++;
+          }
+        }
+        if (removed) updates.seats = seats;
+        extra.removed = removed;
+      } else if (action === 'lock' || action === 'lock_all') {
+        if (!hostOrAdmin) throw httpError(403, 'room host/admin only');
+        if (action === 'lock') {
+          const sk = roomSeatKey(b.seatKey);
+          if (!sk || sk.n < 1 || sk.n > capacity) throw httpError(400, 'invalid seatKey');
+          if (b.locked === true) invites[`lockSeat_${sk.key}`] = true;
+          else delete invites[`lockSeat_${sk.key}`];
+        } else {
+          for (let n = 1; n <= capacity; n++) {
+            if (b.locked === true) invites[`lockSeat_${n}`] = true;
+            else delete invites[`lockSeat_${n}`];
+          }
+        }
+        updates.invites = invites;
+      } else if (action === 'vip') {
+        if (!hostOrAdmin) throw httpError(403, 'room host/admin only');
+        const sk = roomSeatKey(b.seatKey);
+        if (!sk || sk.n < 1 || sk.n > capacity) throw httpError(400, 'invalid seatKey');
+        const vip = b.vip === true;
+        if (seats[sk.key] && typeof seats[sk.key] === 'object') {
+          const seat = { ...seats[sk.key] };
+          if (vip) seat.vipSeat = true;
+          else delete seat.vipSeat;
+          seats[sk.key] = seat;
+          updates.seats = seats;
+        } else {
+          if (vip) invites[`vipSeat_${sk.key}`] = true;
+          else delete invites[`vipSeat_${sk.key}`];
+          updates.invites = invites;
+        }
+      } else if (action === 'sticker') {
+        const name = roomText(b.name || '', 40, 'name');
+        if (!name) throw httpError(400, 'name is required');
+        const fx = roomMap(room.seatFx);
+        fx[me] = { name, dur: 3000, at: now };
+        updates.seatFx = fx;
+      }
+      const setFields = { ...updates, updatedAt: now };
+      await Room.updateOne({ roomId }, { $set: setFields }, { session });
+      const saved = await Room.findOne({ roomId }).session(session).lean();
+      return { saved, keys: [...Object.keys(updates), 'updatedAt'], extra };
+    });
+    res.json({ ok: true, roomId, ...out.extra, fields: roomFields(out.saved, out.keys), room: roomPublic(out.saved) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const action = String(b.action || '');
+    if (!['mute', 'unmute', 'mute_all', 'remove', 'kick', 'ban', 'invite', 'admin_add', 'admin_remove'].includes(action)) {
+      return res.status(400).json({ ok: false, error: 'unsupported action' });
+    }
+    const targetUid = String(b.targetUid || '').trim();
+    if (['mute', 'unmute', 'remove', 'kick', 'ban', 'invite', 'admin_add', 'admin_remove'].includes(action) && !targetUid) {
+      return res.status(400).json({ ok: false, error: 'targetUid is required' });
+    }
+    if (targetUid && targetUid === me) return res.status(400).json({ ok: false, error: 'cannot target yourself' });
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const room = await loadRoomDoc(roomId, session);
+      const role = roomRoleInfo(room, me);
+      const seats = roomMap(room.seats);
+      const muted = roomMap(room.muted);
+      let invites = roomMap(room.invites);
+      const admins = roomMap(room.admins);
+      const updates = {};
+      const extra = {};
+      let kicked = null;
+      if (action === 'mute' || action === 'unmute') {
+        if (!canRoomModerate(room, me, targetUid)) throw httpError(403, 'permission nahi hai');
+        muted[targetUid] = action === 'mute';
+        updates.muted = muted;
+      } else if (action === 'mute_all') {
+        if (!role.host && !role.admin) throw httpError(403, 'room host/admin only');
+        let count = 0;
+        for (const val of Object.values(seats)) {
+          const uid = val && typeof val === 'object' ? String(val.uid || '') : '';
+          if (uid && uid !== me) {
+            muted[uid] = true;
+            count++;
+          }
+        }
+        if (!count) throw httpError(400, 'Koi seated user nahi');
+        updates.muted = muted;
+      } else if (action === 'remove' || action === 'kick' || action === 'ban') {
+        if (action === 'ban') {
+          if (!role.host) throw httpError(403, 'sirf owner ban kar sakta hai');
+        } else if (!canRoomModerate(room, me, targetUid)) {
+          throw httpError(403, 'permission nahi hai');
+        }
+        let removed = 0;
+        let targetName = String(b.name || '');
+        for (const [key, val] of Object.entries(seats)) {
+          if (val && typeof val === 'object' && String(val.uid || '') === targetUid) {
+            if (!targetName) targetName = String(val.name || '');
+            delete seats[key];
+            removed++;
+          }
+        }
+        if (!targetName) {
+          const tu = await User.findOne({ uid: targetUid }).session(session).lean();
+          targetName = String((tu && tu.name) || '');
+        }
+        muted[targetUid] = false;
+        updates.seats = seats;
+        updates.muted = muted;
+        extra.removed = removed > 0;
+        if (action === 'kick' || action === 'ban') {
+          const kickKey = `${roomId}::${targetUid}`;
+          let kd = await RoomKick.findOne({ kickKey }).session(session);
+          if (!kd) kd = new RoomKick({ kickKey, roomId, uid: targetUid, createdAt: now });
+          kd.set({
+            name: targetName,
+            by: me,
+            ban: action === 'ban',
+            minutes: 15,
+            until: new Date(now.getTime() + 15 * 60 * 1000),
+            updatedAt: now,
+          });
+          await kd.save({ session });
+          kicked = roomKickPublic(kd);
+        }
+      } else if (action === 'invite') {
+        if (!canRoomModerate(room, me, targetUid)) throw httpError(403, 'permission nahi hai');
+        const capacity = Math.min(Math.max(Math.trunc(Number(room.capacity) || 10), 1), 30);
+        let free = 0;
+        for (let i = 1; i <= capacity; i++) {
+          if (!seats[String(i)]) {
+            free = i;
+            break;
+          }
+        }
+        if (!free) throw httpError(409, 'Sab seats bhare hain');
+        invites[targetUid] = free;
+        let moved = false;
+        if (targetUid.startsWith('fake_')) {
+          let oldKey = null;
+          for (const [key, val] of Object.entries(seats)) {
+            if (val && typeof val === 'object' && String(val.uid || '') === targetUid) {
+              oldKey = key;
+              break;
+            }
+          }
+          if (oldKey && oldKey !== String(free)) {
+            const oldSeat = seats[oldKey];
+            delete seats[oldKey];
+            seats[String(free)] = oldSeat;
+            moved = true;
+          }
+        }
+        updates.invites = invites;
+        updates.enterPermission = 'invite';
+        if (moved) updates.seats = seats;
+        extra.seatKey = String(free);
+      } else if (action === 'admin_add' || action === 'admin_remove') {
+        if (!role.host) throw httpError(403, 'sirf owner admin bana/hatа sakta hai');
+        if (targetUid === String(room.hostId || '')) throw httpError(400, 'owner already host hai');
+        if (action === 'admin_add') {
+          if (!admins[targetUid]) {
+            let nm = String(b.name || '');
+            if (!nm) {
+              const tu = await User.findOne({ uid: targetUid }).session(session).lean();
+              nm = String((tu && tu.name) || 'Admin');
+            }
+            admins[targetUid] = { name: nm, at: now };
+          }
+        } else {
+          delete admins[targetUid];
+        }
+        updates.admins = admins;
+      }
+      const setFields = { ...updates, updatedAt: now };
+      await Room.updateOne({ roomId }, { $set: setFields }, { session });
+      const saved = await Room.findOne({ roomId }).session(session).lean();
+      return { saved, keys: [...Object.keys(updates), 'updatedAt'], extra, kicked };
+    });
+    res.json({ ok: true, roomId, ...out.extra, ...(out.kicked ? { kicked: out.kicked } : {}), fields: roomFields(out.saved, out.keys), room: roomPublic(out.saved) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/rooms/:roomId/follow', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const me = req.user.uid;
+    const follow = (req.body || {}).follow === true || (req.body || {}).follow === 'true';
+    const out = await runTx(async (session) => {
+      const room = await loadRoomDoc(roomId, session);
+      const key = `${roomId}::${me}`;
+      if (!follow) {
+        const del = await RoomFollower.deleteOne({ followKey: key }).session(session);
+        return { following: false, deleted: true, removed: (del && del.deletedCount) > 0 };
+      }
+      if (String(room.hostId || '') === me) throw httpError(400, 'owner apne room ko follow nahi kar sakta');
+      const user = await User.findOne({ uid: me }).session(session).lean();
+      const now = new Date();
+      let f = await RoomFollower.findOne({ followKey: key }).session(session);
+      if (!f) f = new RoomFollower({ followKey: key, roomId, uid: me, createdAt: now });
+      f.set({ name: roomText((req.body || {}).name || (user && user.name) || 'Guest', 80, 'name'), updatedAt: now });
+      await f.save({ session });
+      return { following: true, follower: roomFollowerPublic(f) };
+    });
+    res.json({ ok: true, roomId, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/rooms/:roomId/end', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const me = req.user.uid;
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const room = await loadRoomDoc(roomId, session);
+      const role = roomRoleInfo(room, me);
+      if (!role.host) throw httpError(403, 'sirf room owner end kar sakta hai');
+      const updates = { seats: {}, muted: {}, admins: {}, invites: {}, seatFx: {}, announcement: '', updatedAt: now };
+      await Room.updateOne({ roomId }, { $set: updates }, { session });
+      let rs = await RoomState.findOne({ roomId }).session(session);
+      if (!rs) rs = new RoomState({ roomId, hostUid: String(room.hostId || ''), giftCoins: 0, giftCount: 0, grantedLevel: 1 });
+      rs.set({ listeners: 0, updatedAt: now });
+      await rs.save({ session });
+      const saved = await Room.findOne({ roomId }).session(session).lean();
+      return { saved };
+    });
+    res.json({ ok: true, roomId, listeners: 0, fields: roomFields(out.saved, ['seats', 'muted', 'admins', 'invites', 'seatFx', 'announcement', 'listeners', 'updatedAt']), room: roomPublic(out.saved) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/rooms/:roomId/messages', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const me = req.user.uid;
+    const room = await Room.findOne({ roomId }).lean();
+    if (!room) return res.status(404).json({ ok: false, error: 'room not found' });
+    const role = roomRoleInfo(room, me);
+    if (!role.host && !role.admin) return res.status(403).json({ ok: false, error: 'room host/admin only' });
+    const del = await RoomMessage.deleteMany({ roomId });
+    res.json({ ok: true, roomId, deleted: (del && del.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // ROOM PRESENCE + WEEKLY SEAT DIAMONDS
 // ---------------------------------------------------------------------------
 app.post('/api/rooms/:roomId/presence', writeLimiter, requireAuth, async (req, res) => {
@@ -2132,6 +2638,115 @@ function chatImportFields(raw) {
     }
   }
   return set;
+}
+
+const ROOM_SEAT_MAX = 30;
+const ROOM_TS_KEYS = ['createdAt', 'updatedAt', 'endedAt', 'startedAt', 'at', 'until', 'expiresAt'];
+
+function roomRandomId() {
+  return crypto.randomBytes(12).toString('hex');
+}
+function roomMap(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+}
+function roomSeatKey(value) {
+  const s = String(value === undefined || value === null ? '' : value).trim();
+  if (!/^\d{1,2}$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < 0 || n > ROOM_SEAT_MAX) return null;
+  return { key: String(n), n };
+}
+function roomDateRecursive(value) {
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.map(roomDateRecursive);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = roomDateRecursive(v);
+    return out;
+  }
+  return value;
+}
+function roomImportDates(value, key) {
+  if (Array.isArray(value)) return value.map((v) => roomImportDates(v, ''));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = roomImportDates(v, k);
+    return out;
+  }
+  if (key && ROOM_TS_KEYS.includes(key) && typeof value === 'string' && value) {
+    const d = cpDate(value);
+    if (d) return d;
+  }
+  return value;
+}
+function roomPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (k === '_id' || k === '__v') continue;
+    out[k] = roomDateRecursive(v);
+  }
+  return out;
+}
+function roomFields(room, keys) {
+  const out = {};
+  for (const k of keys) {
+    if (room && room[k] !== undefined) out[k] = roomDateRecursive(room[k]);
+  }
+  return out;
+}
+function roomKickPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (['_id', '__v', 'kickKey'].includes(k)) continue;
+    out[k] = v instanceof Date ? v.toISOString() : v;
+  }
+  return out;
+}
+function roomFollowerPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (['_id', '__v', 'followKey'].includes(k)) continue;
+    out[k] = v instanceof Date ? v.toISOString() : v;
+  }
+  return out;
+}
+async function loadRoomDoc(roomId, session) {
+  const room = await Room.findOne({ roomId }).session(session);
+  if (!room) throw httpError(404, 'room not found');
+  return room;
+}
+function roomRoleInfo(room, me) {
+  const owner = String((room && room.hostId) || '');
+  const globalAdmin = isAdminUid(me);
+  const isHost = globalAdmin || owner === me;
+  const admins = roomMap(room && room.admins);
+  const isAdmin = !isHost && !!(admins[me] && (admins[me] === true || typeof admins[me] === 'object'));
+  return { owner, globalAdmin, host: isHost, admin: isAdmin };
+}
+function canRoomModerate(room, me, targetUid) {
+  if (!targetUid || targetUid === me) return false;
+  const role = roomRoleInfo(room, me);
+  if (role.globalAdmin) return true;
+  if (role.host) return !isAdminUid(targetUid) || targetUid === role.owner;
+  if (!role.admin) return false;
+  if (targetUid === role.owner) return false;
+  if (isAdminUid(targetUid)) return false;
+  const admins = roomMap(room.admins);
+  return !admins[targetUid];
+}
+function roomText(value, max, field) {
+  const v = String(value === undefined || value === null ? '' : value).trim();
+  if (v.length > max) throw httpError(400, `${field} too long`);
+  return v;
+}
+function roomImage(value, field) {
+  const v = String(value === undefined || value === null ? '' : value);
+  if (v.length > 4000000) throw httpError(400, `${field} too large`);
+  if (v && !/^https?:\/\//i.test(v) && !/^data:image\//i.test(v)) throw httpError(400, `${field} must be an image URL/data URI`);
+  return v;
 }
 
 function cpWaterFields(target, now) {
@@ -3739,6 +4354,135 @@ app.post('/api/admin/blocked-users/import', requireAdmin, async (req, res) => {
       updated++;
     }
     res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/rooms-full/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).rooms) ? req.body.rooms : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'rooms[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 rooms per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const roomId = String(raw.roomId || raw.id || '').trim();
+      if (!roomId) continue;
+      const set = roomImportDates({ ...raw }, '');
+      for (const k of ['_id', 'id', '__v', 'roomId']) delete set[k];
+      await Room.findOneAndUpdate(
+        { roomId },
+        { $set: set, $setOnInsert: { roomId } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      const hostId = String(raw.hostId || raw.hostUid || '');
+      if (hostId) {
+        await RoomState.findOneAndUpdate(
+          { roomId },
+          {
+            $set: { hostUid: hostId },
+            $setOnInsert: { roomId, giftCoins: 0, giftCount: 0, grantedLevel: 1, room_today: 0, room_week: 0, room_month: 0, room_all: 0 },
+          },
+          { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+        );
+      }
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/room-followers/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).followers) ? req.body.followers : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'followers[] required' });
+    if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'max 5000 rows per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const roomId = String(raw.roomId || '').trim();
+      const uid = String(raw.uid || '').trim();
+      if (!roomId || !uid) continue;
+      const followKey = `${roomId}::${uid}`;
+      await RoomFollower.findOneAndUpdate(
+        { followKey },
+        {
+          $set: { name: String(raw.name || 'Guest') },
+          $setOnInsert: { followKey, roomId, uid, createdAt: cpDate(raw.createdAt) || new Date() },
+        },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/room-kicks/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).kicks) ? req.body.kicks : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'kicks[] required' });
+    if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'max 5000 rows per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const roomId = String(raw.roomId || '').trim();
+      const uid = String(raw.uid || '').trim();
+      if (!roomId || !uid) continue;
+      const kickKey = `${roomId}::${uid}`;
+      await RoomKick.findOneAndUpdate(
+        { kickKey },
+        {
+          $set: {
+            name: String(raw.name || ''),
+            by: String(raw.by || ''),
+            ban: raw.ban === true,
+            minutes: Number(raw.minutes) || 15,
+            until: cpDate(raw.until) || new Date(Date.now() + 15 * 60 * 1000),
+          },
+          $setOnInsert: { kickKey, roomId, uid, createdAt: cpDate(raw.createdAt) || new Date() },
+        },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/rooms/delete', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String((req.body || {}).roomId || '').trim();
+    if (!roomId) return res.status(400).json({ ok: false, error: 'roomId is required' });
+    const [room, state, kicks, followers, messages] = await Promise.all([
+      Room.deleteOne({ roomId }),
+      RoomState.deleteOne({ roomId }),
+      RoomKick.deleteMany({ roomId }),
+      RoomFollower.deleteMany({ roomId }),
+      RoomMessage.deleteMany({ roomId }),
+    ]);
+    res.json({
+      ok: true,
+      roomId,
+      deleted: {
+        room: (room && room.deletedCount) || 0,
+        state: (state && state.deletedCount) || 0,
+        kicks: (kicks && kicks.deletedCount) || 0,
+        followers: (followers && followers.deletedCount) || 0,
+        messages: (messages && messages.deletedCount) || 0,
+      },
+    });
   } catch (err) {
     respondError(res, err);
   }
