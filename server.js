@@ -318,6 +318,26 @@ const cpBondSchema = new mongoose.Schema(
   { collection: 'cp_bonds', strict: false, minimize: false }
 );
 
+const cpRequestSchema = new mongoose.Schema(
+  {
+    requestId: { type: String, required: true, unique: true, index: true },
+    from: { type: String, index: true },
+    to: { type: String, index: true },
+    status: { type: String, default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'cp_requests', strict: false, minimize: false }
+);
+const cpPairSchema = new mongoose.Schema(
+  {
+    pairId: { type: String, required: true, unique: true, index: true },
+    members: { type: [String], default: [], index: true },
+    names: { type: [String], default: [] },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'cp_pairs', strict: false, minimize: false }
+);
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
 const StoreItem = mongoose.models.StoreItem || mongoose.model('StoreItem', storeItemSchema);
@@ -331,6 +351,8 @@ const CpBondCounter = mongoose.models.CpBondCounter || mongoose.model('CpBondCou
 const RoomMessage = mongoose.models.RoomMessage || mongoose.model('RoomMessage', roomMessageSchema);
 const CpProposal = mongoose.models.CpProposal || mongoose.model('CpProposal', cpProposalSchema);
 const CpBond = mongoose.models.CpBond || mongoose.model('CpBond', cpBondSchema);
+const CpRequest = mongoose.models.CpRequest || mongoose.model('CpRequest', cpRequestSchema);
+const CpPair = mongoose.models.CpPair || mongoose.model('CpPair', cpPairSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -1618,6 +1640,103 @@ app.post('/api/cp/bless', writeLimiter, requireAuth, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// LEGACY CP REQUESTS / PAIRS — server canonical state (cp_screen)
+// ---------------------------------------------------------------------------
+app.post('/api/cp/requests', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const to = String(b.to || '').trim();
+    if (!to) return res.status(400).json({ ok: false, error: 'to is required' });
+    if (to === me) return res.status(400).json({ ok: false, error: 'Apne aap ko request nahi bhej sakte' });
+    const myDoc = await User.findOne({ uid: me }).lean();
+    const toDoc = await User.findOne({ uid: to }).lean();
+    if (!toDoc) return res.status(404).json({ ok: false, error: 'user not found' });
+    const requestId = crypto.randomBytes(12).toString('hex');
+    const now = new Date();
+    const doc = new CpRequest({
+      requestId, from: me, to,
+      fromName: String(b.fromName || (myDoc && myDoc.name) || 'User'),
+      toName: String(b.toName || toDoc.name || 'User'),
+      fromGender: b.fromGender === undefined ? null : b.fromGender,
+      toGender: b.toGender === undefined ? null : b.toGender,
+      status: 'pending', createdAt: now,
+    });
+    await doc.save();
+    res.json({ ok: true, id: requestId, request: cpPublic(doc) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/requests/:id/accept', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const requestId = String(req.params.id || '').trim();
+    const out = await runTx(async (session) => {
+      const rq = await CpRequest.findOne({ requestId }).session(session);
+      if (!rq) throw httpError(404, 'request not found');
+      if (rq.to !== me) throw httpError(403, 'forbidden');
+      if (rq.status !== 'pending') return { error: { status: 409, message: 'Request already processed.' } };
+      const meUser = await User.findOne({ uid: me }).session(session);
+      const fromUser = await User.findOne({ uid: rq.from }).session(session);
+      rq.status = 'accepted';
+      await rq.save({ session });
+      const pairId = crypto.randomBytes(12).toString('hex');
+      const pair = new CpPair({
+        pairId, members: [me, rq.from],
+        names: [String((meUser && meUser.name) || 'User'), String(rq.fromName || (fromUser && fromUser.name) || 'User')],
+        createdAt: new Date(),
+      });
+      await pair.save({ session });
+      return { request: cpPublic(rq), pair: cpPublic(pair) };
+    });
+    if (out.error) return res.status(out.error.status).json({ ok: false, error: out.error.message });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/cp/requests/:id/reject', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const requestId = String(req.params.id || '').trim();
+    const out = await runTx(async (session) => {
+      const rq = await CpRequest.findOne({ requestId }).session(session);
+      if (!rq) throw httpError(404, 'request not found');
+      if (rq.to !== me) throw httpError(403, 'forbidden');
+      if (rq.status === 'pending') {
+        rq.status = 'rejected';
+        await rq.save({ session });
+      }
+      return { request: cpPublic(rq) };
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/cp/pairs/:id', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const pairId = String(req.params.id || '').trim();
+    const pair = await CpPair.findOne({ pairId });
+    if (!pair) return res.json({ ok: true, id: pairId, deleted: false });
+    if (!Array.isArray(pair.members) || !pair.members.map(String).includes(me)) return res.status(403).json({ ok: false, error: 'forbidden' });
+    await CpPair.deleteOne({ pairId });
+    res.json({ ok: true, id: pairId, deleted: true });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // CP PROPOSALS / BONDS — server canonical relationship state
 // ---------------------------------------------------------------------------
 function cpDate(v) {
@@ -2867,6 +2986,59 @@ app.post('/api/admin/cp-proposals/import', requireAdmin, async (req, res) => {
       await CpProposal.findOneAndUpdate(
         { proposalId },
         { $set: set, $setOnInsert: { proposalId, createdAt: new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/cp-requests/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).requests) ? req.body.requests : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'requests[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 requests per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const requestId = String(raw.requestId || raw.id || '').trim();
+      if (!requestId) continue;
+      const set = { ...raw };
+      delete set._id; delete set.id; delete set.requestId; delete set.__v; delete set.createdAt;
+      if (set.createdAt === undefined) { /* setOnInsert */ }
+      await CpRequest.findOneAndUpdate(
+        { requestId },
+        { $set: set, $setOnInsert: { requestId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/cp-pairs/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).pairs) ? req.body.pairs : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'pairs[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 pairs per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const pairId = String(raw.pairId || raw.id || '').trim();
+      if (!pairId) continue;
+      const set = { ...raw };
+      delete set._id; delete set.id; delete set.pairId; delete set.__v; delete set.createdAt;
+      await CpPair.findOneAndUpdate(
+        { pairId },
+        { $set: set, $setOnInsert: { pairId, createdAt: cpDate(raw.createdAt) || new Date() } },
         { upsert: true, setDefaultsOnInsert: true, runValidators: false }
       );
       updated++;
