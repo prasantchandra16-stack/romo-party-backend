@@ -1653,6 +1653,12 @@ app.post('/api/rooms/:roomId/seats', writeLimiter, requireAuth, async (req, res)
       if (action === 'take') {
         const sk = roomSeatKey(b.seatKey);
         if (!sk || sk.n < 1 || sk.n > capacity) throw httpError(400, 'invalid seatKey');
+        const kd = await RoomKick.findOne({ kickKey: `${roomId}::${me}` }).session(session);
+        if (kd) {
+          const until = kd.until instanceof Date ? kd.until : new Date(kd.until || 0);
+          if (kd.ban === true) throw httpError(403, 'Aap is room se ban hain');
+          if (until.getTime() > now.getTime()) throw httpError(403, 'Aapko room se kick kiya gaya hai (15 min)');
+        }
         const target = seats[sk.key];
         const targetUid = target && typeof target === 'object' ? String(target.uid || '') : '';
         if (targetUid && targetUid !== me) throw httpError(409, 'Seat already taken');
