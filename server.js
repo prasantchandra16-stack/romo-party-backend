@@ -5457,6 +5457,66 @@ app.post('/api/admin/reports/import', requireAdmin, async (req, res) => {
   }
 });
 
+app.delete('/api/admin/issue-reports/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const d = await IssueReport.deleteOne({ issueReportId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/reports/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const d = await Report.deleteOne({ reportId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/room-invites/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const d = await RoomInvite.deleteOne({ inviteId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/gift-events/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const d = await GiftEvent.deleteOne({ eventId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/gift-broadcasts/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const d = await GiftBroadcast.deleteOne({ broadcastId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 app.get('/api/admin/users', requireAdmin, async (req, res) => {
   try {
     if (!requireDb(res)) return;
