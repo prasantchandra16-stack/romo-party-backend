@@ -5884,14 +5884,19 @@ app.post('/api/admin/users/:uid/balance', requireAdmin, async (req, res) => {
     const uid = String(req.params.uid || '').trim();
     if (!uid) return res.status(400).json({ ok: false, error: 'invalid uid' });
     const b = req.body || {};
-    if (b.coins === undefined && b.diamonds === undefined) return res.status(400).json({ ok: false, error: 'coins or diamonds required' });
+    if (b.coins === undefined && b.diamonds === undefined && b.addCoins === undefined && b.addDiamonds === undefined) {
+      return res.status(400).json({ ok: false, error: 'coins, diamonds, addCoins or addDiamonds required' });
+    }
+    for (const k of ['coins', 'diamonds', 'addCoins', 'addDiamonds']) {
+      if (b[k] !== undefined && !Number.isFinite(Number(b[k]))) return res.status(400).json({ ok: false, error: `${k} must be a number` });
+    }
     const out = await runTx(async (session) => {
       const u = await User.findOne({ uid }).session(session);
       if (!u) throw httpError(404, 'user not found');
       const oldCoins = Math.trunc(Number(u.coins) || 0);
       const oldDiamonds = Math.trunc(Number(u.diamonds) || 0);
-      const newCoins = b.coins === undefined ? oldCoins : Math.trunc(Number(b.coins));
-      const newDiamonds = b.diamonds === undefined ? oldDiamonds : Math.trunc(Number(b.diamonds));
+      const newCoins = b.addCoins !== undefined ? Math.max(0, oldCoins + Math.trunc(Number(b.addCoins))) : (b.coins === undefined ? oldCoins : Math.trunc(Number(b.coins)));
+      const newDiamonds = b.addDiamonds !== undefined ? Math.max(0, oldDiamonds + Math.trunc(Number(b.addDiamonds))) : (b.diamonds === undefined ? oldDiamonds : Math.trunc(Number(b.diamonds)));
       if (!Number.isFinite(newCoins) || newCoins < 0 || !Number.isFinite(newDiamonds) || newDiamonds < 0) throw httpError(400, 'invalid balance');
       const dCoins = newCoins - oldCoins;
       const dDiamonds = newDiamonds - oldDiamonds;
