@@ -399,6 +399,62 @@ const momentCommentSchema = new mongoose.Schema(
   { collection: 'moment_comments', strict: false, minimize: false }
 );
 
+const reportSchema = new mongoose.Schema(
+  {
+    reportId: { type: String, required: true, unique: true, index: true },
+    reporterUid: { type: String, index: true },
+    type: { type: String, default: 'user' },
+    targetUid: { type: String, index: true },
+    chatId: { type: String, default: '' },
+    status: { type: String, default: 'open', index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'reports', strict: false, minimize: false }
+);
+const issueReportSchema = new mongoose.Schema(
+  {
+    issueReportId: { type: String, required: true, unique: true, index: true },
+    uid: { type: String, index: true },
+    subject: { type: String, default: '' },
+    details: { type: String, default: '' },
+    status: { type: String, default: 'open', index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+    resolvedAt: { type: Date, default: null },
+    resolvedBy: { type: String, default: '' },
+  },
+  { collection: 'issue_reports', strict: false, minimize: false }
+);
+const roomInviteSchema = new mongoose.Schema(
+  {
+    inviteId: { type: String, required: true, unique: true, index: true },
+    fromUserId: { type: String, index: true },
+    toUserId: { type: String, index: true },
+    roomId: { type: String, index: true },
+    status: { type: String, default: 'pending' },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'room_invites', strict: false, minimize: false }
+);
+const giftEventSchema = new mongoose.Schema(
+  {
+    eventId: { type: String, required: true, unique: true, index: true },
+    roomId: { type: String, required: true, index: true },
+    from: { type: String, index: true },
+    toUid: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'gift_events', strict: false, minimize: false }
+);
+giftEventSchema.index({ roomId: 1, createdAt: -1 });
+const giftBroadcastSchema = new mongoose.Schema(
+  {
+    broadcastId: { type: String, required: true, unique: true, index: true },
+    from: { type: String, index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'gift_broadcasts', strict: false, minimize: false }
+);
+
 const roomSchema = new mongoose.Schema(
   {
     roomId: { type: String, required: true, unique: true, index: true },
@@ -448,6 +504,11 @@ const RoomKick = mongoose.models.RoomKick || mongoose.model('RoomKick', roomKick
 const RoomFollower = mongoose.models.RoomFollower || mongoose.model('RoomFollower', roomFollowerSchema);
 const Moment = mongoose.models.Moment || mongoose.model('Moment', momentSchema);
 const MomentComment = mongoose.models.MomentComment || mongoose.model('MomentComment', momentCommentSchema);
+const Report = mongoose.models.Report || mongoose.model('Report', reportSchema);
+const IssueReport = mongoose.models.IssueReport || mongoose.model('IssueReport', issueReportSchema);
+const RoomInvite = mongoose.models.RoomInvite || mongoose.model('RoomInvite', roomInviteSchema);
+const GiftEvent = mongoose.models.GiftEvent || mongoose.model('GiftEvent', giftEventSchema);
+const GiftBroadcast = mongoose.models.GiftBroadcast || mongoose.model('GiftBroadcast', giftBroadcastSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -1871,6 +1932,197 @@ app.delete('/api/moments/:momentId/comments/:commentId', writeLimiter, requireAu
 });
 
 // ---------------------------------------------------------------------------
+// REPORTS / ROOM INVITES / GIFT EVENTS
+// ---------------------------------------------------------------------------
+app.post('/api/reports', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const targetUid = String(b.targetUid || b.reportedUid || '').trim();
+    const chatId = String(b.chatId || '').trim();
+    const reason = String(b.reason || '').trim().slice(0, 200);
+    const details = String(b.details || '').trim().slice(0, 2000);
+    if (targetUid && targetUid === me) return res.status(400).json({ ok: false, error: 'cannot report yourself' });
+    if (!targetUid && !chatId && !reason) return res.status(400).json({ ok: false, error: 'targetUid, chatId or reason required' });
+    if (targetUid.length > 200 || chatId.length > 200) return res.status(400).json({ ok: false, error: 'invalid target' });
+    const type = String(b.type || (chatId ? 'chat' : 'user')).trim().slice(0, 30) || 'user';
+    const now = new Date();
+    const reportId = momentRandomId();
+    const doc = new Report({
+      reportId,
+      reporterUid: me,
+      by: me,
+      type,
+      targetUid,
+      reportedUid: targetUid,
+      chatId,
+      reason,
+      details,
+      status: 'open',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await doc.save();
+    const report = simplePublic(doc);
+    const fields = {};
+    for (const k of ['reporterUid', 'by', 'type', 'targetUid', 'reportedUid', 'chatId', 'reason', 'details', 'status', 'createdAt', 'updatedAt']) {
+      if (report[k] !== undefined) fields[k] = report[k];
+    }
+    res.json({ ok: true, id: reportId, report, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/issue-reports', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const subject = String(b.subject || '').trim();
+    if (!subject || subject.length > 200) return res.status(400).json({ ok: false, error: 'subject must be 1..200 chars' });
+    const details = String(b.details || '').trim();
+    if (details.length > 4000) return res.status(400).json({ ok: false, error: 'details too long' });
+    const attachmentBase64 = b.attachmentBase64 === undefined || b.attachmentBase64 === null ? null : String(b.attachmentBase64);
+    if (attachmentBase64 && attachmentBase64.length > 4000000) return res.status(400).json({ ok: false, error: 'attachment too large' });
+    const now = new Date();
+    const issueReportId = momentRandomId();
+    const doc = new IssueReport({
+      issueReportId,
+      uid: me,
+      reporterUid: me,
+      by: me,
+      subject,
+      category: String(b.category || '').trim().slice(0, 80),
+      details,
+      attachmentBase64,
+      attachmentUrl: b.attachmentUrl === undefined ? null : (b.attachmentUrl === null ? null : String(b.attachmentUrl)),
+      attachmentType: b.attachmentType === undefined ? null : (b.attachmentType === null ? null : String(b.attachmentType)),
+      chatId: String(b.chatId || '').trim(),
+      reportedUid: String(b.reportedUid || b.targetUid || '').trim(),
+      reason: String(b.reason || '').trim().slice(0, 200),
+      type: String(b.type || 'issue').slice(0, 30),
+      status: 'open',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await doc.save();
+    const issueReport = simplePublic(doc);
+    const fields = {};
+    for (const k of ['uid', 'reporterUid', 'by', 'subject', 'category', 'details', 'attachmentBase64', 'attachmentUrl', 'attachmentType', 'chatId', 'reportedUid', 'reason', 'type', 'status', 'createdAt', 'updatedAt']) {
+      if (issueReport[k] !== undefined) fields[k] = issueReport[k];
+    }
+    res.json({ ok: true, id: issueReportId, issueReport, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/room-invites', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const toUserId = String(b.toUserId || '').trim();
+    const roomId = String(b.roomId || '').trim();
+    if (!toUserId || toUserId === me) return res.status(400).json({ ok: false, error: 'invalid toUserId' });
+    if (!roomId || roomId.length > 128) return res.status(400).json({ ok: false, error: 'roomId is required' });
+    const room = await Room.findOne({ roomId }).lean();
+    if (!room) return res.status(404).json({ ok: false, error: 'room not found' });
+    const now = new Date();
+    const inviteId = momentRandomId();
+    const doc = new RoomInvite({
+      inviteId,
+      fromUserId: me,
+      toUserId,
+      roomId,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await doc.save();
+    const invite = simplePublic(doc);
+    const fields = {};
+    for (const k of ['fromUserId', 'toUserId', 'roomId', 'status', 'createdAt', 'updatedAt']) {
+      if (invite[k] !== undefined) fields[k] = invite[k];
+    }
+    res.json({ ok: true, id: inviteId, invite, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/rooms/:roomId/gift-events', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const roomId = String(req.params.roomId || '').trim();
+    if (!roomId || roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId)) return res.status(400).json({ ok: false, error: 'invalid roomId' });
+    const room = await Room.findOne({ roomId }).lean();
+    if (!room) return res.status(404).json({ ok: false, error: 'room not found' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const user = await User.findOne({ uid: me }).lean();
+    const now = new Date();
+    const eventId = momentRandomId();
+    const doc = new GiftEvent({
+      eventId,
+      roomId,
+      from: me,
+      fromName: String(b.fromName || (user && user.name) || 'Guest').slice(0, 120),
+      toUid: String(b.toUid || '').trim(),
+      giftName: String(b.giftName || '').trim().slice(0, 120),
+      emoji: String(b.emoji || '').slice(0, 20),
+      svgaUrl: String(b.svgaUrl || '').slice(0, 4000),
+      qty: Number(b.qty) || 1,
+      amount: Number(b.amount) || 0,
+      category: String(b.category || '').slice(0, 60),
+      isGlobalBroadcast: b.isGlobalBroadcast === true,
+      createdAt: now,
+    });
+    await doc.save();
+    const event = simplePublic(doc);
+    const fields = {};
+    for (const k of ['from', 'fromName', 'toUid', 'giftName', 'emoji', 'svgaUrl', 'qty', 'amount', 'category', 'isGlobalBroadcast', 'createdAt']) {
+      if (event[k] !== undefined) fields[k] = event[k];
+    }
+    res.json({ ok: true, id: eventId, event, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/gift-broadcasts', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const user = await User.findOne({ uid: me }).lean();
+    const now = new Date();
+    const broadcastId = momentRandomId();
+    const doc = new GiftBroadcast({
+      broadcastId,
+      from: me,
+      fromName: String(b.fromName || (user && user.name) || 'Guest').slice(0, 120),
+      giftName: String(b.giftName || '').trim().slice(0, 120),
+      emoji: String(b.emoji || '').slice(0, 20),
+      svgaUrl: String(b.svgaUrl || '').slice(0, 4000),
+      qty: Number(b.qty) || 1,
+      createdAt: now,
+    });
+    await doc.save();
+    const broadcast = simplePublic(doc);
+    const fields = {};
+    for (const k of ['from', 'fromName', 'giftName', 'emoji', 'svgaUrl', 'qty', 'createdAt']) {
+      if (broadcast[k] !== undefined) fields[k] = broadcast[k];
+    }
+    res.json({ ok: true, id: broadcastId, broadcast, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // ROOM STRUCTURE — create, settings, seats, moderation, follow, end
 // ---------------------------------------------------------------------------
 app.post('/api/rooms', writeLimiter, requireAuth, async (req, res) => {
@@ -3222,6 +3474,17 @@ function momentNormalizeTags(caption, rawTags) {
 function momentPrivacy(value) {
   const p = String(value || 'public');
   return ['public', 'friends', 'private'].includes(p) ? p : null;
+}
+
+function simplePublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (k === '_id' || k === '__v') continue;
+    if (v instanceof Date) out[k] = v.toISOString();
+    else out[k] = roomDateRecursive(v);
+  }
+  return out;
 }
 
 function cpWaterFields(target, now) {
@@ -5077,6 +5340,118 @@ app.post('/api/admin/moments/delete', requireAdmin, async (req, res) => {
       momentId,
       deleted: { moment: (moment && moment.deletedCount) || 0, comments: (comments && comments.deletedCount) || 0 },
     });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.get('/api/admin/issue-reports', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
+    const status = String(req.query.status || '').trim();
+    const uid = String(req.query.uid || '').trim();
+    const filter = {};
+    if (status) filter.status = status;
+    if (uid) filter.uid = uid;
+    const rows = await IssueReport.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
+    const reports = rows.map((r) => ({ ...simplePublic(r), id: r.issueReportId }));
+    res.json({ ok: true, count: reports.length, reports });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.patch('/api/admin/issue-reports/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id || id.length > 200) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const b = req.body || {};
+    const status = String(b.status || '').trim();
+    if (!['open', 'resolved', 'rejected', 'review'].includes(status)) return res.status(400).json({ ok: false, error: 'invalid status' });
+    const now = new Date();
+    const updates = { status, updatedAt: now };
+    if (status === 'resolved' || status === 'rejected') {
+      updates.resolvedAt = now;
+      updates.resolvedBy = req.user.uid;
+    } else {
+      updates.resolvedAt = null;
+      updates.resolvedBy = '';
+    }
+    const doc = await IssueReport.findOneAndUpdate({ issueReportId: id }, { $set: updates }, { new: true, lean: true });
+    if (!doc) return res.status(404).json({ ok: false, error: 'report not found' });
+    const fields = { status: doc.status, updatedAt: doc.updatedAt instanceof Date ? doc.updatedAt.toISOString() : doc.updatedAt };
+    if (doc.resolvedAt) fields.resolvedAt = doc.resolvedAt instanceof Date ? doc.resolvedAt.toISOString() : doc.resolvedAt;
+    fields.resolvedBy = doc.resolvedBy || '';
+    res.json({ ok: true, id, fields, report: { ...simplePublic(doc), id } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.get('/api/admin/reports', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
+    const rows = await Report.find({}).sort({ createdAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, count: rows.length, reports: rows.map((r) => ({ ...simplePublic(r), id: r.reportId })) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/issue-reports/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).reports) ? req.body.reports : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'reports[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 reports per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const issueReportId = String(raw.issueReportId || raw.id || '').trim();
+      if (!issueReportId) continue;
+      const set = { ...raw };
+      for (const k of ['_id', 'id', 'issueReportId', '__v']) delete set[k];
+      for (const k of ['createdAt', 'updatedAt', 'resolvedAt']) if (set[k] !== undefined) set[k] = set[k] ? (cpDate(set[k]) || null) : null;
+      delete set.createdAt;
+      await IssueReport.findOneAndUpdate(
+        { issueReportId },
+        { $set: set, $setOnInsert: { issueReportId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/reports/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).reports) ? req.body.reports : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'reports[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 reports per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const reportId = String(raw.reportId || raw.id || '').trim();
+      if (!reportId) continue;
+      const set = { ...raw };
+      for (const k of ['_id', 'id', 'reportId', '__v']) delete set[k];
+      for (const k of ['createdAt', 'updatedAt']) if (set[k] !== undefined) set[k] = cpDate(set[k]) || new Date();
+      delete set.createdAt;
+      await Report.findOneAndUpdate(
+        { reportId },
+        { $set: set, $setOnInsert: { reportId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
   } catch (err) {
     respondError(res, err);
   }
