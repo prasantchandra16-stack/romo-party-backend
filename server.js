@@ -5923,6 +5923,82 @@ app.post('/api/admin/users/:uid/balance', requireAdmin, async (req, res) => {
   }
 });
 
+app.delete('/api/admin/applications/:type/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const t = appType(req.params.type);
+    if (!t) return res.status(400).json({ ok: false, error: 'invalid type' });
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const cfg = APP_CONFIG[t];
+    const d = await appModel(t).deleteOne({ [cfg.idField]: id });
+    res.json({ ok: true, id, type: t, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/agencies/:agencyId', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const agencyId = String(req.params.agencyId || '').trim();
+    if (!agencyId) return res.status(400).json({ ok: false, error: 'invalid agencyId' });
+    const d = await Agency.deleteOne({ agencyId });
+    res.json({ ok: true, agencyId, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/logs/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const d = await AdminLog.deleteOne({ logId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/logs/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const rows = Array.isArray(b.logs) ? b.logs : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'logs[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 rows per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const logId = String(raw.logId || raw.id || '').trim() || momentRandomId();
+      const createdAt = cpDate(raw.createdAt) || new Date();
+      const details = raw.details === undefined || raw.details === null ? null : String(raw.details).slice(0, 2000);
+      await AdminLog.findOneAndUpdate(
+        { logId },
+        {
+          $set: {
+            adminUid: String(raw.adminUid || ''),
+            adminEmail: String(raw.adminEmail || ''),
+            action: String(raw.action || '').slice(0, 120),
+            targetId: String(raw.targetId || '').slice(0, 200),
+            targetUid: String(raw.targetUid || '').slice(0, 200),
+            details,
+            createdAt,
+          },
+          $setOnInsert: { logId },
+        },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 app.get('/api/admin/users', requireAdmin, async (req, res) => {
   try {
     if (!requireDb(res)) return;
