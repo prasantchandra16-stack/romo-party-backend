@@ -725,7 +725,7 @@ app.patch('/api/users/me/profile', writeLimiter, requireAuth, async (req, res) =
     const addToSet = b.addToSet && typeof b.addToSet === 'object' && !Array.isArray(b.addToSet) ? b.addToSet : {};
     const deletes = Array.isArray(b.delete) ? b.delete.map((x) => String(x || '').trim()).filter(Boolean) : [];
     for (const k of Object.keys(set)) {
-      if (!(k in PROFILE_STRING_LIMITS) && !['onboarded', 'welcomeShown', 'dob', 'age', 'itemInventory', 'frameInventory'].includes(k)) {
+      if (!(k in PROFILE_STRING_LIMITS) && !['onboarded', 'welcomeShown', 'dob', 'age', 'itemInventory'].includes(k)) {
         return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
       }
     }
@@ -770,21 +770,14 @@ app.patch('/api/users/me/profile', writeLimiter, requireAuth, async (req, res) =
           if (!Number.isFinite(n) || n < 1 || n > 150) throw httpError(400, 'invalid age');
           updates.age = n;
         } else if (k === 'itemInventory') {
-          if (Array.isArray(raw)) {
-            updates.itemInventory = raw.map((x) => String(x || '')).filter(Boolean).slice(0, 500);
-          } else if (raw && typeof raw === 'object') {
-            updates.itemInventory = raw;
-          } else {
-            throw httpError(400, 'itemInventory must be a list or object');
-          }
-        } else if (k === 'frameInventory') {
-          if (!Array.isArray(raw)) throw httpError(400, 'frameInventory must be a list');
-          updates.frameInventory = Array.from(new Set(raw.map((x) => String(x || '')).filter(Boolean))).slice(0, 500);
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) updates.itemInventory = raw;
+          else throw httpError(400, 'itemInventory must be a VIP flag object');
         }
       }
       for (const [k, raw] of Object.entries(addToSet)) {
         const vals = Array.isArray(raw) ? raw.map((x) => String(x || '')).filter(Boolean) : [String(raw || '')].filter(Boolean);
         if (!vals.length) throw httpError(400, 'empty addToSet');
+        if (vals.some((v) => !v.startsWith('vip1_title'))) throw httpError(400, 'addToSet only allows VIP title frames');
         const current = Array.isArray(user.frameInventory) ? user.frameInventory.map(String) : [];
         updates.frameInventory = Array.from(new Set([...current, ...vals])).slice(0, 500);
       }
