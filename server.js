@@ -2219,7 +2219,8 @@ app.post('/api/applications', writeLimiter, requireAuth, async (req, res) => {
       return res.json({ ok: true, id: appealId, application: out, fields: { uid: me, name: out.name, message: out.message, status: 'pending', createdAt: out.createdAt } });
     }
     const id = momentRandomId();
-    const doc = new cfg.model()({
+    const Model = cfg.model();
+    const doc = new Model({
       [cfg.idField]: id,
       uid: me,
       ...fields,
