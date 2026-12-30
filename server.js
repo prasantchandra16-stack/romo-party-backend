@@ -455,6 +455,52 @@ const giftBroadcastSchema = new mongoose.Schema(
   { collection: 'gift_broadcasts', strict: false, minimize: false }
 );
 
+const hostApplicationSchema = new mongoose.Schema(
+  {
+    applicationId: { type: String, required: true, unique: true, index: true },
+    uid: { type: String, index: true },
+    status: { type: String, default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'host_applications', strict: false, minimize: false }
+);
+const bdApplicationSchema = new mongoose.Schema(
+  {
+    applicationId: { type: String, required: true, unique: true, index: true },
+    uid: { type: String, index: true },
+    status: { type: String, default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'bd_applications', strict: false, minimize: false }
+);
+const agencyRequestSchema = new mongoose.Schema(
+  {
+    applicationId: { type: String, required: true, unique: true, index: true },
+    uid: { type: String, index: true },
+    status: { type: String, default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'agency_requests', strict: false, minimize: false }
+);
+const banAppealSchema = new mongoose.Schema(
+  {
+    appealId: { type: String, required: true, unique: true, index: true },
+    uid: { type: String, index: true },
+    status: { type: String, default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'ban_appeals', strict: false, minimize: false }
+);
+const adminLogSchema = new mongoose.Schema(
+  {
+    logId: { type: String, required: true, unique: true, index: true },
+    adminUid: { type: String, index: true },
+    action: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'admin_logs', strict: false, minimize: false }
+);
+
 const roomSchema = new mongoose.Schema(
   {
     roomId: { type: String, required: true, unique: true, index: true },
@@ -509,6 +555,11 @@ const IssueReport = mongoose.models.IssueReport || mongoose.model('IssueReport',
 const RoomInvite = mongoose.models.RoomInvite || mongoose.model('RoomInvite', roomInviteSchema);
 const GiftEvent = mongoose.models.GiftEvent || mongoose.model('GiftEvent', giftEventSchema);
 const GiftBroadcast = mongoose.models.GiftBroadcast || mongoose.model('GiftBroadcast', giftBroadcastSchema);
+const HostApplication = mongoose.models.HostApplication || mongoose.model('HostApplication', hostApplicationSchema);
+const BdApplication = mongoose.models.BdApplication || mongoose.model('BdApplication', bdApplicationSchema);
+const AgencyRequest = mongoose.models.AgencyRequest || mongoose.model('AgencyRequest', agencyRequestSchema);
+const BanAppeal = mongoose.models.BanAppeal || mongoose.model('BanAppeal', banAppealSchema);
+const AdminLog = mongoose.models.AdminLog || mongoose.model('AdminLog', adminLogSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -2123,6 +2174,70 @@ app.post('/api/gift-broadcasts', writeLimiter, requireAuth, async (req, res) => 
 });
 
 // ---------------------------------------------------------------------------
+// APPLICATIONS — host / BD / agency / ban appeal (user submissions)
+// ---------------------------------------------------------------------------
+app.post('/api/applications', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const t = appType(b.type);
+    if (!t) return res.status(400).json({ ok: false, error: 'type must be host, bd, agency or ban_appeal' });
+    const cfg = APP_CONFIG[t];
+    const user = await User.findOne({ uid: me }).lean();
+    const now = new Date();
+    const fields = {};
+    for (const k of cfg.fields) {
+      if (b[k] === undefined || b[k] === null) continue;
+      fields[k] = String(b[k]).trim();
+    }
+    if (t === 'host' || t === 'bd') {
+      if (!fields.name || fields.name.length < 2) return res.status(400).json({ ok: false, error: 'name required' });
+      if (!/^\d{10}$/.test(fields.phone || '')) return res.status(400).json({ ok: false, error: 'phone must be 10 digits' });
+    }
+    if (t === 'host' && !fields.category) return res.status(400).json({ ok: false, error: 'category required' });
+    if (t === 'agency') {
+      if (!fields.agencyName || fields.agencyName.length < 3) return res.status(400).json({ ok: false, error: 'agencyName must be 3+ chars' });
+      if (!fields.bdCode || fields.bdCode.length < 4) return res.status(400).json({ ok: false, error: 'bdCode must be 4+ chars' });
+      if (!fields.contact || fields.contact.length < 6) return res.status(400).json({ ok: false, error: 'contact required' });
+    }
+    if (t === 'ban_appeal') {
+      if (!fields.message || fields.message.length > 2000) return res.status(400).json({ ok: false, error: 'message must be 1..2000 chars' });
+      const appealId = me;
+      let doc = await BanAppeal.findOne({ appealId });
+      const isNew = !doc;
+      if (!doc) doc = new BanAppeal({ appealId, createdAt: now });
+      doc.set({
+        uid: me,
+        name: fields.name || (user && user.name) || 'Guest',
+        message: fields.message,
+        status: 'pending',
+        updatedAt: now,
+      });
+      await doc.save();
+      const out = appPublic(doc, t);
+      return res.json({ ok: true, id: appealId, application: out, fields: { uid: me, name: out.name, message: out.message, status: 'pending', createdAt: out.createdAt } });
+    }
+    const id = momentRandomId();
+    const doc = new cfg.model()({
+      [cfg.idField]: id,
+      uid: me,
+      ...fields,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await doc.save();
+    const out = appPublic(doc, t);
+    const mirrorFields = { uid: me, status: 'pending', createdAt: out.createdAt };
+    for (const k of cfg.fields) if (out[k] !== undefined) mirrorFields[k] = out[k];
+    res.json({ ok: true, id, application: out, fields: mirrorFields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // ROOM STRUCTURE — create, settings, seats, moderation, follow, end
 // ---------------------------------------------------------------------------
 app.post('/api/rooms', writeLimiter, requireAuth, async (req, res) => {
@@ -3484,6 +3599,41 @@ function simplePublic(doc) {
     if (v instanceof Date) out[k] = v.toISOString();
     else out[k] = roomDateRecursive(v);
   }
+  return out;
+}
+
+const APP_CONFIG = {
+  host: {
+    model: () => HostApplication,
+    idField: 'applicationId',
+    fields: ['name', 'phone', 'city', 'category', 'experience', 'agencyRef', 'social'],
+  },
+  bd: {
+    model: () => BdApplication,
+    idField: 'applicationId',
+    fields: ['name', 'phone', 'city', 'experience', 'social'],
+  },
+  agency: {
+    model: () => AgencyRequest,
+    idField: 'applicationId',
+    fields: ['name', 'agencyName', 'description', 'contact', 'reason', 'bdCode', 'bdUid', 'bdName'],
+  },
+  ban_appeal: {
+    model: () => BanAppeal,
+    idField: 'appealId',
+    fields: ['name', 'message'],
+  },
+};
+function appType(value) {
+  const t = String(value || '').trim();
+  return APP_CONFIG[t] ? t : null;
+}
+function appModel(t) {
+  return APP_CONFIG[t].model();
+}
+function appPublic(doc, t) {
+  const out = simplePublic(doc);
+  out.id = out[APP_CONFIG[t].idField] || out.id || '';
   return out;
 }
 
@@ -5512,6 +5662,257 @@ app.delete('/api/admin/gift-broadcasts/:id', requireAdmin, async (req, res) => {
     if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
     const d = await GiftBroadcast.deleteOne({ broadcastId: id });
     res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.get('/api/admin/applications/:type', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const t = appType(req.params.type);
+    if (!t) return res.status(400).json({ ok: false, error: 'invalid type' });
+    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
+    const status = String(req.query.status || '').trim();
+    const filter = status ? { status } : {};
+    const rows = await appModel(t).find(filter).sort({ createdAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, count: rows.length, applications: rows.map((r) => appPublic(r, t)) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.patch('/api/admin/applications/:type/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const t = appType(req.params.type);
+    if (!t) return res.status(400).json({ ok: false, error: 'invalid type' });
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const b = req.body || {};
+    const status = String(b.status || '').trim();
+    const allowed = t === 'ban_appeal' ? ['pending', 'resolved', 'rejected'] : ['pending', 'approved', 'rejected'];
+    if (!allowed.includes(status)) return res.status(400).json({ ok: false, error: 'invalid status' });
+    const cfg = APP_CONFIG[t];
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const doc = await appModel(t).findOne({ [cfg.idField]: id }).session(session);
+      if (!doc) throw httpError(404, 'application not found');
+      const updates = { status, updatedAt: now };
+      let userFields = null;
+      let deletedUserFields = [];
+      let agency = null;
+      if (t === 'ban_appeal') {
+        updates.resolvedAt = status === 'resolved' || status === 'rejected' ? now : null;
+        updates.resolvedBy = status === 'resolved' || status === 'rejected' ? req.user.uid : '';
+        if (status === 'resolved') {
+          const u = await User.findOne({ uid: id }).session(session);
+          if (u) {
+            await User.updateOne({ uid: id }, { $set: { banned: false, updatedAt: now }, $unset: { bannedUntil: 1, banReason: 1 } }, { session });
+            userFields = { banned: false };
+            deletedUserFields = ['bannedUntil', 'banReason'];
+          }
+        }
+      } else {
+        updates.reviewedAt = now;
+        updates.reviewedBy = req.user.uid;
+        if (status === 'rejected' && b.rejectReason !== undefined) updates.rejectReason = String(b.rejectReason || '').slice(0, 500);
+        if (t === 'host' && status === 'approved') {
+          const u = await User.findOne({ uid: doc.uid }).session(session);
+          if (u) {
+            u.set({ isHost: true, hostApprovedAt: now, updatedAt: now });
+            await u.save({ session });
+            userFields = { isHost: true, hostApprovedAt: now.toISOString() };
+          }
+        }
+        if (t === 'agency') {
+          if (status === 'approved') {
+            const agencyId = String(b.agencyId || doc.agencyId || '').trim() || `AG${Date.now().toString(36).toUpperCase()}`;
+            const bdId = String(b.bdId || doc.bdId || '').trim() || `BD${Date.now().toString(36).toUpperCase()}`;
+            updates.agencyId = agencyId;
+            updates.bdId = bdId;
+            const agencyName = String(doc.agencyName || doc.name || 'Agency');
+            await Agency.findOneAndUpdate(
+              { agencyId },
+              {
+                $set: {
+                  name: agencyName,
+                  bdId,
+                  bdCode: String(doc.bdCode || ''),
+                  ownerUid: String(doc.uid || ''),
+                  contact: String(doc.contact || ''),
+                  description: String(doc.description || ''),
+                  status: 'approved',
+                  commission: 5,
+                  members: 1,
+                  rating: 0,
+                  approvedBy: req.user.uid,
+                  updatedAt: now,
+                },
+                $setOnInsert: { agencyId, createdAt: now },
+              },
+              { session, upsert: true, setDefaultsOnInsert: true, runValidators: false }
+            );
+            agency = {
+              id,
+              agencyId,
+              bdId,
+              bdCode: String(doc.bdCode || ''),
+              name: agencyName,
+              ownerUid: String(doc.uid || ''),
+              contact: String(doc.contact || ''),
+              description: String(doc.description || ''),
+              status: 'approved',
+              commission: 5,
+              members: 1,
+              rating: 0,
+            };
+            const u = await User.findOne({ uid: doc.uid }).session(session);
+            if (u) {
+              u.set({ agency: agencyName, agencyStatus: 'approved', updatedAt: now });
+              await u.save({ session });
+              userFields = { agency: agencyName, agencyStatus: 'approved' };
+            }
+          } else if (status === 'rejected') {
+            const u = await User.findOne({ uid: doc.uid }).session(session);
+            if (u) {
+              u.set({ agencyStatus: 'rejected', updatedAt: now });
+              await u.save({ session });
+              userFields = { agencyStatus: 'rejected' };
+            }
+          }
+        }
+      }
+      doc.set(updates);
+      await doc.save({ session });
+      return { doc, userFields, deletedUserFields, agency };
+    });
+    const application = appPublic(out.doc, t);
+    const fields = {};
+    for (const k of ['status', 'reviewedAt', 'reviewedBy', 'rejectReason', 'resolvedAt', 'resolvedBy', 'agencyId', 'bdId', 'updatedAt']) {
+      if (out.doc[k] !== undefined) fields[k] = out.doc[k] instanceof Date ? out.doc[k].toISOString() : out.doc[k];
+    }
+    res.json({
+      ok: true,
+      id,
+      type: t,
+      fields,
+      application,
+      ...(out.userFields ? { userFields: out.userFields } : {}),
+      ...(out.deletedUserFields.length ? { deletedUserFields: out.deletedUserFields } : {}),
+      ...(out.agency ? { agency: out.agency } : {}),
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/applications/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const t = appType(b.type);
+    if (!t) return res.status(400).json({ ok: false, error: 'invalid type' });
+    const rows = Array.isArray(b.applications) ? b.applications : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'applications[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 rows per import' });
+    const cfg = APP_CONFIG[t];
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const id = String(raw[cfg.idField] || raw.id || '').trim();
+      if (!id) continue;
+      const set = { ...raw };
+      for (const k of ['_id', 'id', cfg.idField, '__v']) delete set[k];
+      for (const k of ['createdAt', 'updatedAt', 'reviewedAt', 'resolvedAt']) {
+        if (set[k] !== undefined) set[k] = set[k] ? (cpDate(set[k]) || null) : null;
+      }
+      delete set.createdAt;
+      await appModel(t).findOneAndUpdate(
+        { [cfg.idField]: id },
+        { $set: set, $setOnInsert: { [cfg.idField]: id, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, type: t, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/logs', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const action = String(b.action || '').trim();
+    if (!action || action.length > 120) return res.status(400).json({ ok: false, error: 'action required' });
+    const now = new Date();
+    const logId = momentRandomId();
+    const doc = new AdminLog({
+      logId,
+      adminUid: req.user.uid,
+      adminEmail: String(req.user.email || ''),
+      action,
+      targetId: String(b.targetId || '').slice(0, 200),
+      targetUid: String(b.targetUid || '').slice(0, 200),
+      details: b.details === undefined || b.details === null ? b.details || null : String(b.details).slice(0, 2000),
+      createdAt: now,
+    });
+    await doc.save();
+    const log = simplePublic(doc);
+    res.json({ ok: true, id: logId, log, fields: { adminUid: log.adminUid, adminEmail: log.adminEmail, action: log.action, targetId: log.targetId, targetUid: log.targetUid, details: log.details, createdAt: log.createdAt } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.get('/api/admin/logs', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
+    const rows = await AdminLog.find({}).sort({ createdAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, count: rows.length, logs: rows.map((r) => ({ ...simplePublic(r), id: r.logId })) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/users/:uid/balance', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    const b = req.body || {};
+    if (b.coins === undefined && b.diamonds === undefined) return res.status(400).json({ ok: false, error: 'coins or diamonds required' });
+    const out = await runTx(async (session) => {
+      const u = await User.findOne({ uid }).session(session);
+      if (!u) throw httpError(404, 'user not found');
+      const oldCoins = Math.trunc(Number(u.coins) || 0);
+      const oldDiamonds = Math.trunc(Number(u.diamonds) || 0);
+      const newCoins = b.coins === undefined ? oldCoins : Math.trunc(Number(b.coins));
+      const newDiamonds = b.diamonds === undefined ? oldDiamonds : Math.trunc(Number(b.diamonds));
+      if (!Number.isFinite(newCoins) || newCoins < 0 || !Number.isFinite(newDiamonds) || newDiamonds < 0) throw httpError(400, 'invalid balance');
+      const dCoins = newCoins - oldCoins;
+      const dDiamonds = newDiamonds - oldDiamonds;
+      if (!dCoins && !dDiamonds) return { u, oldCoins, oldDiamonds, dCoins, dDiamonds, txs: [] };
+      const now = new Date();
+      u.set({ coins: newCoins, diamonds: newDiamonds, updatedAt: now });
+      await u.save({ session });
+      const rows = [];
+      if (dCoins) rows.push({ uid, type: 'admin_adjust', currency: 'coins', amount: dCoins, balanceAfter: newCoins, meta: { note: String(b.note || '').slice(0, 500), adminUid: req.user.uid } });
+      if (dDiamonds) rows.push({ uid, type: 'admin_adjust', currency: 'diamonds', amount: dDiamonds, balanceAfter: newDiamonds, meta: { note: String(b.note || '').slice(0, 500), adminUid: req.user.uid } });
+      const txs = await Transaction.create(rows, { session });
+      return { u, oldCoins, oldDiamonds, dCoins, dDiamonds, txs };
+    });
+    res.json({
+      ok: true,
+      uid,
+      wallet: { coins: Number(out.u.coins) || 0, diamonds: Number(out.u.diamonds) || 0 },
+      deltas: { coins: out.dCoins, diamonds: out.dDiamonds },
+      transactions: out.txs,
+      fields: { coins: Number(out.u.coins) || 0, diamonds: Number(out.u.diamonds) || 0, updatedAt: new Date().toISOString() },
+    });
   } catch (err) {
     respondError(res, err);
   }
