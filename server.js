@@ -5791,7 +5791,7 @@ app.patch('/api/admin/applications/:type/:id', requireAdmin, async (req, res) =>
     const application = appPublic(out.doc, t);
     const fields = {};
     for (const k of ['status', 'reviewedAt', 'reviewedBy', 'rejectReason', 'resolvedAt', 'resolvedBy', 'agencyId', 'bdId', 'updatedAt']) {
-      if (out.doc[k] !== undefined) fields[k] = out.doc[k] instanceof Date ? out.doc[k].toISOString() : out.doc[k];
+      if (application[k] !== undefined) fields[k] = application[k];
     }
     res.json({
       ok: true,
