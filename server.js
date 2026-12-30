@@ -686,6 +686,214 @@ async function authSyncHandler(req, res) {
 app.post('/api/auth/sync', writeLimiter, requireAuth, authSyncHandler);
 app.post('/api/users/sync', writeLimiter, requireAuth, authSyncHandler); // old Flutter builds compat
 
+// ---------------------------------------------------------------------------
+// PROFILE / COSMETICS — profile fields, activity, expiry cleanup
+// ---------------------------------------------------------------------------
+const PROFILE_STRING_LIMITS = {
+  name: 120,
+  gender: 20,
+  country: 60,
+  username: 60,
+  bio: 1000,
+  avatar: 4000000,
+  photoUrl: 4000000,
+  birthday: 20,
+  activeTitle: 80,
+  avatarFrame: 4000000,
+  vipFrameThumb: 4000000,
+  chatBubble: 80,
+  chatColor: 80,
+  entryEffect: 120,
+  rideEffect: 120,
+  entryMessage: 300,
+  vipCard: 80,
+  vipBubble: 80,
+  vipTag: 80,
+  vipEntry: 80,
+  vipRoomFrame: 80,
+  entryBanner: 80,
+  frameId: 120,
+};
+const PROFILE_DELETE_FIELDS = ['avatarFrame', 'chatBubble', 'entryEffect', 'rideEffect', 'entryMessage', 'vipFrameThumb', 'frameId', 'itemExpiry', 'frameExpiresAt', 'entryExpiresAt'];
+
+app.patch('/api/users/me/profile', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = req.user.uid;
+    const b = req.body || {};
+    const set = b.set && typeof b.set === 'object' && !Array.isArray(b.set) ? b.set : {};
+    const addToSet = b.addToSet && typeof b.addToSet === 'object' && !Array.isArray(b.addToSet) ? b.addToSet : {};
+    const deletes = Array.isArray(b.delete) ? b.delete.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    for (const k of Object.keys(set)) {
+      if (!(k in PROFILE_STRING_LIMITS) && !['onboarded', 'welcomeShown', 'dob', 'age', 'itemInventory', 'frameInventory'].includes(k)) {
+        return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+      }
+    }
+    for (const k of Object.keys(addToSet)) {
+      if (k !== 'frameInventory') return res.status(400).json({ ok: false, error: `addToSet not allowed: ${k}` });
+    }
+    for (const k of deletes) {
+      if (!PROFILE_DELETE_FIELDS.includes(k)) return res.status(400).json({ ok: false, error: `delete not allowed: ${k}` });
+    }
+    if (!Object.keys(set).length && !Object.keys(addToSet).length && !deletes.length) {
+      return res.status(400).json({ ok: false, error: 'nothing to update' });
+    }
+    const out = await runTx(async (session) => {
+      const user = await User.findOne({ uid }).session(session);
+      if (!user) throw httpError(404, 'user not found');
+      const now = new Date();
+      const updates = {};
+      for (const [k, raw] of Object.entries(set)) {
+        if (k in PROFILE_STRING_LIMITS) {
+          const lim = PROFILE_STRING_LIMITS[k];
+          const v = String(raw === undefined || raw === null ? '' : raw);
+          if (v.length > lim) throw httpError(400, `${k} too long`);
+          if (k === 'name') {
+            const nm = v.trim();
+            if (!nm) throw httpError(400, 'name cannot be empty');
+            updates.name = nm;
+          } else {
+            updates[k] = v;
+          }
+        } else if (k === 'onboarded' || k === 'welcomeShown') {
+          if (typeof raw !== 'boolean') throw httpError(400, `${k} must be boolean`);
+          updates[k] = raw;
+        } else if (k === 'dob') {
+          if (raw === null || raw === '') updates.dob = null;
+          else {
+            const d = chatDate(raw);
+            if (!d) throw httpError(400, 'invalid dob');
+            updates.dob = d;
+          }
+        } else if (k === 'age') {
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n < 1 || n > 150) throw httpError(400, 'invalid age');
+          updates.age = n;
+        } else if (k === 'itemInventory') {
+          if (Array.isArray(raw)) {
+            updates.itemInventory = raw.map((x) => String(x || '')).filter(Boolean).slice(0, 500);
+          } else if (raw && typeof raw === 'object') {
+            updates.itemInventory = raw;
+          } else {
+            throw httpError(400, 'itemInventory must be a list or object');
+          }
+        } else if (k === 'frameInventory') {
+          if (!Array.isArray(raw)) throw httpError(400, 'frameInventory must be a list');
+          updates.frameInventory = Array.from(new Set(raw.map((x) => String(x || '')).filter(Boolean))).slice(0, 500);
+        }
+      }
+      for (const [k, raw] of Object.entries(addToSet)) {
+        const vals = Array.isArray(raw) ? raw.map((x) => String(x || '')).filter(Boolean) : [String(raw || '')].filter(Boolean);
+        if (!vals.length) throw httpError(400, 'empty addToSet');
+        const current = Array.isArray(user.frameInventory) ? user.frameInventory.map(String) : [];
+        updates.frameInventory = Array.from(new Set([...current, ...vals])).slice(0, 500);
+      }
+      for (const k of deletes) updates[k] = undefined;
+      const setFields = { updatedAt: now };
+      for (const [k, v] of Object.entries(updates)) {
+        if (v !== undefined) setFields[k] = v;
+      }
+      const update = { $set: setFields };
+      const unset = deletes.filter((k) => updates[k] === undefined);
+      if (unset.length) update.$unset = Object.fromEntries(unset.map((k) => [k, 1]));
+      await User.updateOne({ uid }, update, { session });
+      const saved = await User.findOne({ uid }).session(session).lean();
+      const keys = [...Object.keys(set).filter((k) => !deletes.includes(k)), ...Object.keys(addToSet), 'updatedAt'];
+      const fields = {};
+      for (const k of keys) {
+        if (saved && saved[k] !== undefined) fields[k] = roomDateRecursive(saved[k]);
+      }
+      return { fields, deleted: deletes };
+    });
+    res.json({ ok: true, uid, fields: out.fields, deleted: out.deleted });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/users/me/active', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = req.user.uid;
+    const now = new Date();
+    const saved = await User.findOneAndUpdate(
+      { uid },
+      { $set: { lastActive: now, updatedAt: now } },
+      { new: true, lean: true }
+    );
+    if (!saved) return res.status(404).json({ ok: false, error: 'user not found' });
+    res.json({ ok: true, uid, fields: { lastActive: now.toISOString() } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/users/me/cleanup-expired', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = req.user.uid;
+    const out = await runTx(async (session) => {
+      const u = await User.findOne({ uid }).session(session);
+      if (!u) throw httpError(404, 'user not found');
+      const now = new Date();
+      const rawExp = u.vipExpiresAt || u.vipExpiry;
+      const vipExp = rawExp ? new Date(rawExp) : null;
+      let level = Number(u.vipLevel) || 0;
+      let vipExpired = false;
+      if (vipExp && !Number.isNaN(vipExp.getTime()) && vipExp.getTime() < now.getTime()) {
+        vipExpired = true;
+        level = 0;
+      }
+      const updates = {};
+      const deleted = [];
+      if (Array.isArray(u.itemInventory)) {
+        const keep = [];
+        const inv = u.itemInventory.map(String);
+        for (const raw of inv) {
+          const parts = raw.split('@');
+          const key = parts[0] || '';
+          const isVip = key.startsWith('vip1_');
+          if (isVip && level <= 0) continue;
+          if (parts.length > 1) {
+            const dt = new Date(parts[1]);
+            if (!Number.isNaN(dt.getTime()) && dt.getTime() < now.getTime()) continue;
+          }
+          keep.push(raw);
+        }
+        if (keep.length !== inv.length) updates.itemInventory = keep;
+      }
+      if (vipExpired) {
+        updates.vipLevel = 0;
+        updates.vipExp = 0;
+        updates.vipPoints = 0;
+        deleted.push('vipExpiresAt');
+      }
+      if (level <= 0) {
+        const frame = String(u.avatarFrame || '');
+        if (frame.includes('assets/vip/')) updates.avatarFrame = '';
+        if (String(u.chatBubble || '') === 'vip_1') updates.chatBubble = '';
+        if (String(u.entryEffect || '') === 'vip_1') updates.entryEffect = '';
+        if (String(u.rideEffect || '') === 'vip_1') updates.rideEffect = '';
+      }
+      if (!Object.keys(updates).length && !deleted.length) return { fields: {}, deleted: [] };
+      const setFields = { ...updates, updatedAt: now };
+      const update = { $set: setFields };
+      if (deleted.includes('vipExpiresAt')) update.$unset = { vipExpiresAt: 1, vipExpiry: 1 };
+      await User.updateOne({ uid }, update, { session });
+      const saved = await User.findOne({ uid }).session(session).lean();
+      const fields = {};
+      for (const k of Object.keys(updates)) {
+        if (saved && saved[k] !== undefined) fields[k] = roomDateRecursive(saved[k]);
+      }
+      fields.updatedAt = now.toISOString();
+      return { fields, deleted };
+    });
+    res.json({ ok: true, uid, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 app.get('/api/users/:uid', requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
@@ -3747,7 +3955,7 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
         const u = await User.findOne({ uid }).session(session);
         if (!u) throw httpError(404, 'user not found');
         if (u.welcomeShown === true || u.welcomeClaimedAt) {
-          return { alreadyClaimed: true, rewardType: 'welcome_gift', wallet: rewardWallet(u), inventory: welcomeInventory(u.toObject()) };
+          return { alreadyClaimed: true, welcomeShown: true, rewardType: 'welcome_gift', wallet: rewardWallet(u), inventory: welcomeInventory(u.toObject()) };
         }
         const inv = welcomeInventory(u.toObject());
         const now = new Date();
@@ -3795,6 +4003,7 @@ app.post('/api/rewards/claim', writeLimiter, requireAuth, async (req, res) => {
           },
           wallet: rewardWallet(u),
           inventory: welcomeInventory(u.toObject()),
+          welcomeShown: true,
           transaction: tx,
         };
       });
@@ -4120,6 +4329,45 @@ app.post('/api/store/purchase', writeLimiter, requireAuth, async (req, res) => {
       throw e;
     }
     res.json({ ok: true, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/store/equip', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = req.user.uid;
+    const b = req.body || {};
+    const itemId = String(b.itemId || '').trim();
+    if (!itemId || itemId.length > 200 || /[\x00-\x1f\x7f]/.test(itemId)) return res.status(400).json({ ok: false, error: 'invalid itemId' });
+    const remove = b.remove === true;
+    const item = await StoreItem.findOne({ itemId }).lean();
+    const type = String((item && item.type) || b.type || '');
+    const field = storeEquipField(type);
+    if (!field) return res.status(400).json({ ok: false, error: 'unsupported equip type' });
+    const out = await runTx(async (session) => {
+      const u = await User.findOne({ uid }).session(session);
+      if (!u) throw httpError(404, 'user not found');
+      const inv = welcomeInventory(u.toObject());
+      const owned = inv.frameInventory.includes(itemId) || inv.itemInventory.includes(itemId);
+      const meta = item && item.meta && typeof item.meta === 'object' ? item.meta : {};
+      const ref = String(b.ref || meta.builtin || meta.svgaUrl || (item && item.assetUrl) || '').trim() || `fb:${itemId}`;
+      if (ref.length > 4000) throw httpError(400, 'ref too long');
+      const currentlyEquipped = String(u[field] || '') === ref;
+      if (!owned && !(remove && currentlyEquipped)) throw httpError(403, 'item not owned');
+      const now = new Date();
+      const fields = { [field]: remove ? '' : ref };
+      u.set(field, remove ? '' : ref);
+      if (type === 'avatar_frame') {
+        fields.frameId = remove ? '' : itemId;
+        u.set('frameId', remove ? '' : itemId);
+      }
+      u.set('updatedAt', now);
+      await u.save({ session });
+      return { fields };
+    });
+    res.json({ ok: true, uid, itemId, fields: out.fields });
   } catch (err) {
     respondError(res, err);
   }
