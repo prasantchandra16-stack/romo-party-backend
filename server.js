@@ -4213,6 +4213,7 @@ function storeEquipField(type) {
     case 'chat_bubble': return 'chatBubble';
     case 'entry_message': return 'entryMessage';
     case 'ride': return 'rideEffect';
+    case 'car': return 'rideEffect';
     case 'entry_effect': return 'entryEffect';
     default: return '';
   }
