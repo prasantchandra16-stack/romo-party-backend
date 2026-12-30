@@ -381,6 +381,24 @@ const cpPairSchema = new mongoose.Schema(
   { collection: 'cp_pairs', strict: false, minimize: false }
 );
 
+const momentSchema = new mongoose.Schema(
+  {
+    momentId: { type: String, required: true, unique: true, index: true },
+    uid: { type: String, default: '', index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'moments', strict: false, minimize: false }
+);
+const momentCommentSchema = new mongoose.Schema(
+  {
+    commentId: { type: String, required: true, unique: true, index: true },
+    momentId: { type: String, required: true, index: true },
+    uid: { type: String, default: '', index: true },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { collection: 'moment_comments', strict: false, minimize: false }
+);
+
 const roomSchema = new mongoose.Schema(
   {
     roomId: { type: String, required: true, unique: true, index: true },
@@ -428,6 +446,8 @@ const BlockedUser = mongoose.models.BlockedUser || mongoose.model('BlockedUser',
 const Room = mongoose.models.Room || mongoose.model('Room', roomSchema);
 const RoomKick = mongoose.models.RoomKick || mongoose.model('RoomKick', roomKickSchema);
 const RoomFollower = mongoose.models.RoomFollower || mongoose.model('RoomFollower', roomFollowerSchema);
+const Moment = mongoose.models.Moment || mongoose.model('Moment', momentSchema);
+const MomentComment = mongoose.models.MomentComment || mongoose.model('MomentComment', momentCommentSchema);
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -1471,6 +1491,179 @@ app.post('/api/rank/sync', writeLimiter, requireAuth, async (req, res) => {
     const fields = applyUserCounters(u, { rankCats: [], amount: 0, includeGiftSent: true, now: new Date() });
     await u.save();
     res.json({ ok: true, uid: req.user.uid, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MOMENTS — create, privacy, likes, comments, delete
+// ---------------------------------------------------------------------------
+app.post('/api/moments', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const me = req.user.uid;
+    const b = req.body || {};
+    const photo = String(b.photo || '');
+    if (!photo) return res.status(400).json({ ok: false, error: 'photo is required' });
+    if (photo.length > 4000000) return res.status(400).json({ ok: false, error: 'photo too large' });
+    const caption = String(b.caption || '').trim();
+    if (caption.length > 2000) return res.status(400).json({ ok: false, error: 'caption too long' });
+    const privacy = momentPrivacy(b.privacy);
+    if (!privacy) return res.status(400).json({ ok: false, error: 'invalid privacy' });
+    const user = await User.findOne({ uid: me }).lean();
+    const now = new Date();
+    const momentId = momentRandomId();
+    const doc = new Moment({
+      momentId,
+      uid: me,
+      displayId: String((user && user.displayId) || b.displayId || ''),
+      name: String((user && user.name) || b.name || 'Guest'),
+      avatar: String((user && (user.avatar || user.avatarUrl || user.photoUrl)) || b.avatar || ''),
+      photo,
+      caption,
+      tags: momentNormalizeTags(caption, b.tags),
+      privacy,
+      likeCount: 0,
+      likedBy: [],
+      views: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await doc.save();
+    const moment = momentPublic(doc);
+    res.json({ ok: true, id: momentId, moment, fields: momentMirrorFields(moment) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.patch('/api/moments/:momentId', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const momentId = String(req.params.momentId || '').trim();
+    if (!momentId || momentId.length > 200 || /[\x00-\x1f\x7f]/.test(momentId)) return res.status(400).json({ ok: false, error: 'invalid momentId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const privacy = momentPrivacy(b.privacy);
+    if (!privacy) return res.status(400).json({ ok: false, error: 'invalid privacy' });
+    const out = await runTx(async (session) => {
+      const moment = await Moment.findOne({ momentId }).session(session);
+      if (!moment) throw httpError(404, 'moment not found');
+      if (String(moment.uid || '') !== me && !isAdminUid(me)) throw httpError(403, 'only the moment owner can change privacy');
+      const now = new Date();
+      moment.set({ privacy, updatedAt: now });
+      await moment.save({ session });
+      return { fields: { privacy, updatedAt: now.toISOString() } };
+    });
+    res.json({ ok: true, id: momentId, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/moments/:momentId/like', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const momentId = String(req.params.momentId || '').trim();
+    if (!momentId || momentId.length > 200 || /[\x00-\x1f\x7f]/.test(momentId)) return res.status(400).json({ ok: false, error: 'invalid momentId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const out = await runTx(async (session) => {
+      const moment = await Moment.findOne({ momentId }).session(session);
+      if (!moment) throw httpError(404, 'moment not found');
+      if (!momentCanView(moment, me)) throw httpError(403, 'moment is private');
+      const likedBy = Array.isArray(moment.likedBy) ? moment.likedBy.map(String) : [];
+      const has = likedBy.includes(me);
+      const shouldLike = b.like === undefined ? !has : b.like === true || b.like === 'true';
+      let next;
+      if (shouldLike) next = has ? likedBy : [...likedBy, me];
+      else next = likedBy.filter((x) => x !== me);
+      const now = new Date();
+      moment.set({ likedBy: next, likeCount: next.length, updatedAt: now });
+      await moment.save({ session });
+      return { liked: next.includes(me), fields: { likedBy: next, likeCount: next.length, updatedAt: now.toISOString() } };
+    });
+    res.json({ ok: true, id: momentId, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/moments/:momentId', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const momentId = String(req.params.momentId || '').trim();
+    if (!momentId || momentId.length > 200 || /[\x00-\x1f\x7f]/.test(momentId)) return res.status(400).json({ ok: false, error: 'invalid momentId' });
+    const me = req.user.uid;
+    const out = await runTx(async (session) => {
+      const moment = await Moment.findOne({ momentId }).session(session);
+      if (!moment) throw httpError(404, 'moment not found');
+      if (String(moment.uid || '') !== me && !isAdminUid(me)) throw httpError(403, 'only the moment owner can delete');
+      const cdel = await MomentComment.deleteMany({ momentId }).session(session);
+      await Moment.deleteOne({ momentId }).session(session);
+      return { deleted: { moment: 1, comments: (cdel && cdel.deletedCount) || 0 } };
+    });
+    res.json({ ok: true, id: momentId, ...out });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/moments/:momentId/comments', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const momentId = String(req.params.momentId || '').trim();
+    if (!momentId || momentId.length > 200 || /[\x00-\x1f\x7f]/.test(momentId)) return res.status(400).json({ ok: false, error: 'invalid momentId' });
+    const me = req.user.uid;
+    const b = req.body || {};
+    const text = String(b.text || '').trim();
+    if (!text || text.length > 1000) return res.status(400).json({ ok: false, error: 'text must be 1..1000 chars' });
+    const out = await runTx(async (session) => {
+      const moment = await Moment.findOne({ momentId }).session(session);
+      if (!moment) throw httpError(404, 'moment not found');
+      if (!momentCanView(moment, me)) throw httpError(403, 'moment is private');
+      const user = await User.findOne({ uid: me }).session(session).lean();
+      const now = new Date();
+      const commentId = momentRandomId();
+      const doc = new MomentComment({
+        commentId,
+        momentId,
+        uid: me,
+        name: String((user && user.name) || b.name || 'Guest'),
+        avatar: String((user && (user.avatar || user.avatarUrl || user.photoUrl)) || b.avatar || ''),
+        text,
+        createdAt: now,
+      });
+      await doc.save({ session });
+      return { commentId, comment: momentCommentPublic(doc) };
+    });
+    const fields = momentCommentMirrorFields(out.comment);
+    res.json({ ok: true, id: out.commentId, comment: out.comment, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/moments/:momentId/comments/:commentId', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const momentId = String(req.params.momentId || '').trim();
+    const commentId = String(req.params.commentId || '').trim();
+    if (!momentId || momentId.length > 200 || /[\x00-\x1f\x7f]/.test(momentId)) return res.status(400).json({ ok: false, error: 'invalid momentId' });
+    if (!commentId || commentId.length > 200 || /[\x00-\x1f\x7f]/.test(commentId)) return res.status(400).json({ ok: false, error: 'invalid commentId' });
+    const me = req.user.uid;
+    const out = await runTx(async (session) => {
+      const moment = await Moment.findOne({ momentId }).session(session);
+      if (!moment) throw httpError(404, 'moment not found');
+      const comment = await MomentComment.findOne({ commentId, momentId }).session(session);
+      if (!comment) throw httpError(404, 'comment not found');
+      const allowed = String(comment.uid || '') === me || String(moment.uid || '') === me || isAdminUid(me);
+      if (!allowed) throw httpError(403, 'forbidden');
+      await MomentComment.deleteOne({ commentId, momentId }).session(session);
+      return { deleted: true };
+    });
+    res.json({ ok: true, id: commentId, momentId, ...out });
   } catch (err) {
     respondError(res, err);
   }
@@ -2766,6 +2959,68 @@ function roomImage(value, field) {
   if (v.length > 4000000) throw httpError(400, `${field} too large`);
   if (v && !/^https?:\/\//i.test(v) && !/^data:image\//i.test(v)) throw httpError(400, `${field} must be an image URL/data URI`);
   return v;
+}
+
+function momentRandomId() {
+  return crypto.randomBytes(12).toString('hex');
+}
+function momentPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (k === '_id' || k === '__v') continue;
+    out[k] = v instanceof Date ? v.toISOString() : v;
+  }
+  return out;
+}
+function momentMirrorFields(moment) {
+  const out = {};
+  for (const [k, v] of Object.entries(moment || {})) {
+    if (['_id', '__v', 'momentId'].includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+function momentCommentPublic(doc) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : (doc || {});
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (['_id', '__v', 'commentId'].includes(k)) continue;
+    out[k] = v instanceof Date ? v.toISOString() : v;
+  }
+  return out;
+}
+function momentCommentMirrorFields(comment) {
+  const out = {};
+  for (const [k, v] of Object.entries(comment || {})) {
+    if (['_id', '__v', 'commentId', 'momentId'].includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+function momentCanView(moment, uid) {
+  if (!moment) return false;
+  if (String(moment.privacy || 'public') === 'public') return true;
+  if (String(moment.uid || '') === uid) return true;
+  return isAdminUid(uid);
+}
+function momentNormalizeTags(caption, rawTags) {
+  let tags = [];
+  if (Array.isArray(rawTags)) {
+    tags = rawTags.map((x) => String(x || '').replace(/^#/, '').trim().toLowerCase()).filter(Boolean);
+  } else {
+    const re = /#([A-Za-z0-9_]+)/g;
+    let m;
+    while ((m = re.exec(String(caption || '')))) {
+      const t = String(m[1] || '').toLowerCase();
+      if (t) tags.push(t);
+    }
+  }
+  return Array.from(new Set(tags)).slice(0, 30).map((t) => t.slice(0, 50));
+}
+function momentPrivacy(value) {
+  const p = String(value || 'public');
+  return ['public', 'friends', 'private'].includes(p) ? p : null;
 }
 
 function cpWaterFields(target, now) {
@@ -4501,6 +4756,84 @@ app.post('/api/admin/rooms/delete', requireAdmin, async (req, res) => {
         followers: (followers && followers.deletedCount) || 0,
         messages: (messages && messages.deletedCount) || 0,
       },
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/moments/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).moments) ? req.body.moments : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'moments[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 moments per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const momentId = String(raw.momentId || raw.id || '').trim();
+      if (!momentId) continue;
+      const set = { ...raw };
+      for (const k of ['_id', 'id', 'momentId', '__v']) delete set[k];
+      for (const k of ['createdAt', 'updatedAt']) if (set[k] !== undefined) set[k] = cpDate(set[k]) || new Date();
+      delete set.createdAt;
+      if (set.likedBy !== undefined && !Array.isArray(set.likedBy)) set.likedBy = [];
+      if (set.likeCount === undefined) set.likeCount = Array.isArray(set.likedBy) ? set.likedBy.length : 0;
+      await Moment.findOneAndUpdate(
+        { momentId },
+        { $set: set, $setOnInsert: { momentId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/moment-comments/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = Array.isArray((req.body || {}).comments) ? req.body.comments : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'comments[] required' });
+    if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'max 5000 comments per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const momentId = String(raw.momentId || '').trim();
+      const commentId = String(raw.commentId || raw.id || '').trim();
+      if (!momentId || !commentId) continue;
+      const set = { ...raw };
+      for (const k of ['_id', 'id', 'commentId', 'momentId', '__v']) delete set[k];
+      if (set.createdAt !== undefined) set.createdAt = cpDate(set.createdAt) || new Date();
+      delete set.createdAt;
+      await MomentComment.findOneAndUpdate(
+        { commentId },
+        { $set: set, $setOnInsert: { commentId, momentId, createdAt: cpDate(raw.createdAt) || new Date() } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/moments/delete', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const momentId = String((req.body || {}).momentId || '').trim();
+    if (!momentId) return res.status(400).json({ ok: false, error: 'momentId is required' });
+    const [moment, comments] = await Promise.all([
+      Moment.deleteOne({ momentId }),
+      MomentComment.deleteMany({ momentId }),
+    ]);
+    res.json({
+      ok: true,
+      momentId,
+      deleted: { moment: (moment && moment.deletedCount) || 0, comments: (comments && comments.deletedCount) || 0 },
     });
   } catch (err) {
     respondError(res, err);
