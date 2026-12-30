@@ -5906,8 +5906,8 @@ app.post('/api/admin/users/:uid/balance', requireAdmin, async (req, res) => {
       u.set({ coins: newCoins, diamonds: newDiamonds, updatedAt: now });
       await u.save({ session });
       const rows = [];
-      if (dCoins) rows.push({ uid, type: 'admin_adjust', currency: 'coins', amount: dCoins, balanceAfter: newCoins, meta: { note: String(b.note || '').slice(0, 500), adminUid: req.user.uid } });
-      if (dDiamonds) rows.push({ uid, type: 'admin_adjust', currency: 'diamonds', amount: dDiamonds, balanceAfter: newDiamonds, meta: { note: String(b.note || '').slice(0, 500), adminUid: req.user.uid } });
+      if (dCoins) rows.push({ uid, type: 'admin_adjust', currency: 'coins', amount: dCoins, balanceAfter: newCoins, idempotencyKey: `admin_adjust:${crypto.randomUUID()}:coins`, meta: { note: String(b.note || '').slice(0, 500), adminUid: req.user.uid } });
+      if (dDiamonds) rows.push({ uid, type: 'admin_adjust', currency: 'diamonds', amount: dDiamonds, balanceAfter: newDiamonds, idempotencyKey: `admin_adjust:${crypto.randomUUID()}:diamonds`, meta: { note: String(b.note || '').slice(0, 500), adminUid: req.user.uid } });
       const txs = await Transaction.create(rows, { session });
       return { u, oldCoins, oldDiamonds, dCoins, dDiamonds, txs };
     });
