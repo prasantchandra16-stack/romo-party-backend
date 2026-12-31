@@ -774,10 +774,17 @@ async function authSyncHandler(req, res) {
       set.avatarUrl = a;
     }
     if (body.displayId !== undefined) set.displayId = String(body.displayId || '').slice(0, 40);
+    if (body.photoUrl !== undefined) set.photoUrl = String(body.photoUrl || '').slice(0, 2048);
+    if (body.loginType !== undefined) set.loginType = String(body.loginType || '').slice(0, 20);
+    set.updatedAt = new Date();
     const existed = await User.exists({ uid });
+    const onInsert = { uid, createdAt: new Date(), coins: 1500, diamonds: 500 };
+    for (const [k, v] of Object.entries({ vipLevel: 0, gender: '', country: '', banned: false })) {
+      if (!(k in set)) onInsert[k] = v;
+    }
     const user = await User.findOneAndUpdate(
       { uid },
-      { $set: set, $setOnInsert: { uid, createdAt: new Date(), coins: 1500, diamonds: 500 } },
+      { $set: set, $setOnInsert: onInsert },
       { upsert: true, new: true, setDefaultsOnInsert: true, lean: true }
     );
     if (!existed) {
@@ -2530,11 +2537,11 @@ app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req,
     const me = req.user.uid;
     const b = req.body || {};
     const action = String(b.action || '');
-    if (!['mute', 'unmute', 'mute_all', 'remove', 'kick', 'ban', 'invite', 'admin_add', 'admin_remove'].includes(action)) {
+    if (!['mute', 'unmute', 'mute_all', 'remove', 'kick', 'ban', 'unkick', 'invite', 'admin_add', 'admin_remove'].includes(action)) {
       return res.status(400).json({ ok: false, error: 'unsupported action' });
     }
     const targetUid = String(b.targetUid || '').trim();
-    if (['mute', 'unmute', 'remove', 'kick', 'ban', 'invite', 'admin_add', 'admin_remove'].includes(action) && !targetUid) {
+    if (['mute', 'unmute', 'remove', 'kick', 'ban', 'unkick', 'invite', 'admin_add', 'admin_remove'].includes(action) && !targetUid) {
       return res.status(400).json({ ok: false, error: 'targetUid is required' });
     }
     if (targetUid && targetUid === me) return res.status(400).json({ ok: false, error: 'cannot target yourself' });
@@ -2635,6 +2642,12 @@ app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req,
         updates.enterPermission = 'invite';
         if (moved) updates.seats = seats;
         extra.seatKey = String(free);
+      } else if (action === 'unkick') {
+        if (!role.host && !role.admin) throw httpError(403, 'room host/admin only');
+        const kickKey = `${roomId}::${targetUid}`;
+        const del = await RoomKick.deleteOne({ kickKey }).session(session);
+        extra.deleted = (del && del.deletedCount) > 0;
+        extra.targetUid = targetUid;
       } else if (action === 'admin_add' || action === 'admin_remove') {
         if (!role.host) throw httpError(403, 'sirf owner admin bana/hatа sakta hai');
         if (targetUid === String(room.hostId || '')) throw httpError(400, 'owner already host hai');
@@ -5995,6 +6008,134 @@ app.post('/api/admin/logs/import', requireAdmin, async (req, res) => {
       updated++;
     }
     res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+const ADMIN_USER_STRING_LIMITS = {
+  name: 120, username: 60, gender: 20, country: 60, bio: 1000, phone: 30, language: 20,
+  hostStatus: 20, loginType: 20, banReason: 500, vipReason: 200, avatar: 4000000, photoUrl: 4000000,
+};
+const ADMIN_USER_BOOL_FIELDS = ['canGoLive', 'isHost', 'onboarded', 'welcomeShown', 'banned', 'deleted'];
+const ADMIN_USER_NUM_FIELDS = ['vipLevel', 'age'];
+const ADMIN_USER_DATE_FIELDS = ['vipExpiresAt', 'vipExpiry', 'vipUntil', 'bannedAt', 'bannedUntil', 'deletedAt', 'hostApprovedAt', 'dob'];
+
+app.get('/api/admin/users/:uid', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    const user = await User.findOne({ uid }).lean();
+    if (!user) return res.status(404).json({ ok: false, error: 'user not found' });
+    res.json({ ok: true, user });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.patch('/api/admin/users/:uid', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    const b = req.body || {};
+    const keys = Object.keys(b);
+    if (!keys.length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    for (const k of keys) {
+      if (!(k in ADMIN_USER_STRING_LIMITS) && !ADMIN_USER_BOOL_FIELDS.includes(k) && !ADMIN_USER_NUM_FIELDS.includes(k) && !ADMIN_USER_DATE_FIELDS.includes(k)) {
+        return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+      }
+    }
+    const target = await User.findOne({ uid }).lean();
+    if (!target) return res.status(404).json({ ok: false, error: 'user not found' });
+    if ((b.banned === true || b.deleted === true) && (isAdminUid(uid) || isAdminEmail(target.email))) {
+      return res.status(400).json({ ok: false, error: 'cannot ban or delete an admin account' });
+    }
+    if (req.user && req.user.uid === uid && (b.banned === true || b.deleted === true)) {
+      return res.status(400).json({ ok: false, error: 'cannot ban or delete your own account' });
+    }
+    const now = new Date();
+    const set = { updatedAt: now };
+    const unset = {};
+    for (const k of keys) {
+      const raw = b[k];
+      if (k in ADMIN_USER_STRING_LIMITS) {
+        const v = String(raw === undefined || raw === null ? '' : raw);
+        if (v.length > ADMIN_USER_STRING_LIMITS[k]) return res.status(400).json({ ok: false, error: `${k} too long` });
+        if (k === 'name') {
+          const nm = v.trim();
+          if (!nm) return res.status(400).json({ ok: false, error: 'name cannot be empty' });
+          set.name = nm;
+        } else if (k === 'banReason') {
+          set[k] = v.slice(0, 500);
+        } else if (k === 'vipReason') {
+          set[k] = v.slice(0, 200);
+        } else {
+          set[k] = v;
+        }
+      } else if (ADMIN_USER_BOOL_FIELDS.includes(k)) {
+        if (typeof raw !== 'boolean') return res.status(400).json({ ok: false, error: `${k} must be boolean` });
+        set[k] = raw;
+      } else if (ADMIN_USER_NUM_FIELDS.includes(k)) {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return res.status(400).json({ ok: false, error: `invalid ${k}` });
+        if (k === 'vipLevel' && (n < 0 || n > 100)) return res.status(400).json({ ok: false, error: 'vipLevel out of range' });
+        if (k === 'age' && (n < 1 || n > 150)) return res.status(400).json({ ok: false, error: 'age out of range' });
+        set[k] = Math.trunc(n);
+      } else if (ADMIN_USER_DATE_FIELDS.includes(k)) {
+        if (raw === null || raw === '') {
+          unset[k] = 1;
+        } else {
+          const d = cpDate(raw);
+          if (!d) return res.status(400).json({ ok: false, error: `invalid ${k}` });
+          set[k] = d;
+        }
+      }
+    }
+    // Cascades: unban clears ban details; restore clears deletedAt; VIP expiry keeps both fields in sync.
+    if (b.banned === false) {
+      for (const k of ['bannedAt', 'bannedUntil', 'banReason']) { delete set[k]; unset[k] = 1; }
+    }
+    if (b.deleted === false) { delete set.deletedAt; unset.deletedAt = 1; }
+    if (b.isHost === true && !('hostApprovedAt' in set) && !('hostApprovedAt' in unset)) set.hostApprovedAt = now;
+    if ('vipExpiresAt' in b || 'vipExpiry' in b) {
+      const exp = set.vipExpiresAt || set.vipExpiry || null;
+      if (exp) { set.vipExpiresAt = exp; set.vipExpiry = exp; }
+      else {
+        delete set.vipExpiresAt; delete set.vipExpiry;
+        unset.vipExpiresAt = 1; unset.vipExpiry = 1;
+      }
+    }
+    for (const k of Object.keys(unset)) delete set[k];
+    const update = { $set: set };
+    if (Object.keys(unset).length) update.$unset = unset;
+    const u = await User.findOneAndUpdate({ uid }, update, { new: true, lean: true });
+    if (!u) return res.status(404).json({ ok: false, error: 'user not found' });
+    const fields = {};
+    for (const [k, v] of Object.entries(set)) {
+      if (k === 'updatedAt') continue;
+      fields[k] = v instanceof Date ? v.toISOString() : v;
+    }
+    const updatedOut = u.updatedAt ? new Date(u.updatedAt) : now;
+    fields.updatedAt = updatedOut.toISOString();
+    res.json({ ok: true, uid, fields, deletedFields: Object.keys(unset), user: u });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/users/:uid', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    const target = await User.findOne({ uid }).lean();
+    if (!target) return res.status(404).json({ ok: false, error: 'user not found' });
+    if (isAdminUid(uid) || isAdminEmail(target.email)) return res.status(400).json({ ok: false, error: 'cannot delete an admin account' });
+    if (req.user && req.user.uid === uid) return res.status(400).json({ ok: false, error: 'cannot delete your own account' });
+    const d = await User.deleteOne({ uid });
+    res.json({ ok: true, uid, deleted: (d && d.deletedCount) || 0 });
   } catch (err) {
     respondError(res, err);
   }
