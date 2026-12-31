@@ -583,6 +583,28 @@ const withdrawalSchema = new mongoose.Schema(
 );
 const Withdrawal = mongoose.models.Withdrawal || mongoose.model('Withdrawal', withdrawalSchema);
 
+const giftSchema = new mongoose.Schema(
+  {
+    giftId: { type: String, required: true, unique: true, index: true },
+    name: { type: String, default: '', index: true },
+    price: { type: Number, default: 0 },
+    active: { type: Boolean, default: true, index: true },
+    order: { type: Number, default: 0 },
+  },
+  { collection: 'gifts', strict: false, minimize: false }
+);
+const Gift = mongoose.models.Gift || mongoose.model('Gift', giftSchema);
+const adminUserSchema = new mongoose.Schema(
+  {
+    uid: { type: String, required: true, unique: true, index: true },
+    role: { type: String, default: 'admin' },
+    active: { type: Boolean, default: true, index: true },
+    addedBy: { type: String, default: '' },
+  },
+  { collection: 'admins', strict: false, minimize: false }
+);
+const AdminUser = mongoose.models.AdminUser || mongoose.model('AdminUser', adminUserSchema);
+
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -681,9 +703,16 @@ async function requireAdmin(req, res, next) {
   try {
     const decoded = await verifyFirebaseIdToken(token);
     const email = String(decoded.email || '').toLowerCase();
-    if (isAdminUid(decoded.uid) || isAdminEmail(email)) {
+    let dbAdmin = false;
+    try {
+      if (mongoose.connection.readyState === 1) {
+        const row = await AdminUser.findOne({ uid: decoded.uid, active: true }).lean();
+        dbAdmin = !!row;
+      }
+    } catch (_) {}
+    if (isAdminUid(decoded.uid) || isAdminEmail(email) || dbAdmin) {
       req.user = { uid: decoded.uid, email, decoded };
-      req.admin = { via: 'firebase' };
+      req.admin = { via: 'firebase', db: dbAdmin };
       return next();
     }
     return res.status(403).json({ ok: false, error: 'Admin access denied' });
@@ -1613,7 +1642,6 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     const fromUid = req.user.uid; // always the verified Firebase user
     const toUid = String(b.toUid || '').trim();
     const currency = String(b.currency || 'coins');
-    const price = Number(b.price);
     const quantity = b.quantity === undefined ? 1 : Number(b.quantity);
     const idem = String(b.idempotencyKey || '').trim();
     const hostUid = String(b.hostUid || '').trim();
@@ -1623,10 +1651,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
     if (!toUid) return res.status(400).json({ ok: false, error: 'toUid is required' });
     if (fromUid === toUid) return res.status(400).json({ ok: false, error: 'cannot gift yourself' });
     if (!CURRENCIES.includes(currency)) return res.status(400).json({ ok: false, error: 'invalid currency' });
-    if (!Number.isSafeInteger(price) || price <= 0) return res.status(400).json({ ok: false, error: 'price must be a positive integer' });
     if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 999) return res.status(400).json({ ok: false, error: 'quantity must be 1..999' });
-    const total = price * quantity;
-    if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ ok: false, error: 'invalid total' });
     if (roomId && (roomId.length > 128 || /[\x00-\x1f\x7f]/.test(roomId))) return res.status(400).json({ ok: false, error: 'invalid roomId' });
     if (seatKey && !/^[A-Za-z0-9_-]{1,20}$/.test(seatKey)) return res.status(400).json({ ok: false, error: 'invalid seatKey' });
     // Room gifts credit the receiver's coins (legacy room watcher did this
@@ -1658,6 +1683,23 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
       if (prev) return duplicateResponse(prev);
     }
 
+    // Gifts are priced by the server-side catalogue — never trust client price/name.
+    const reqGiftId = String(b.giftId || '').trim();
+    const reqGiftName = String(b.giftName || '').trim();
+    let giftDoc = null;
+    if (reqGiftId) giftDoc = await Gift.findOne({ giftId: reqGiftId }).lean();
+    if (!giftDoc && reqGiftName) giftDoc = await Gift.findOne({ name: reqGiftName }).lean();
+    if (!giftDoc && reqGiftId) giftDoc = await Gift.findOne({ name: reqGiftId }).lean();
+    if (!giftDoc) return res.status(400).json({ ok: false, error: 'unknown gift' });
+    if (giftDoc.active === false) return res.status(400).json({ ok: false, error: 'gift is not active' });
+    const price = Math.trunc(Number(giftDoc.price) || 0);
+    if (!Number.isSafeInteger(price) || price <= 0) return res.status(400).json({ ok: false, error: 'gift price not configured' });
+    const total = price * quantity;
+    if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ ok: false, error: 'invalid total' });
+    const giftDocId = String(giftDoc.giftId || reqGiftId || reqGiftName || '');
+    const giftDisplayName = String(giftDoc.name || reqGiftName || 'Gift');
+    const giftMinVip = Math.trunc(Number(giftDoc.minVipLevel) || 0);
+
     const wealthThresholds = await loadThresholds('wealth');
     const charmThresholds = await loadThresholds('charm');
     const roomCfg = await getRoomLevelConfig();
@@ -1667,6 +1709,7 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
         const sender = await User.findOne({ uid: fromUid }).session(session);
         const receiver = await User.findOne({ uid: toUid }).session(session);
         if (!sender || !receiver) throw httpError(404, 'sender or receiver not found');
+        if (giftMinVip > 0 && Number(sender.vipLevel || 0) < giftMinVip) throw httpError(403, `VIP ${giftMinVip}+ required for this gift`);
         if ((sender[currency] || 0) < total) throw httpError(400, 'insufficient ' + currency);
 
         const now = new Date();
@@ -1744,8 +1787,8 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
             amount: -total,
             balanceAfter: sender[currency],
             counterpartyUid: toUid,
-            giftId: String(b.giftId || ''),
-            giftName: String(b.giftName || ''),
+            giftId: giftDocId,
+            giftName: giftDisplayName,
             idempotencyKey: idem ? `${idem}:send` : undefined,
             meta: { quantity, price, wealthExp: newWealthExp, wealthLevel: sender.wealthLevel },
           },
@@ -1756,8 +1799,8 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
             amount: total,
             balanceAfter: newCharmExp,
             counterpartyUid: fromUid,
-            giftId: String(b.giftId || ''),
-            giftName: String(b.giftName || ''),
+            giftId: giftDocId,
+            giftName: giftDisplayName,
             idempotencyKey: idem ? `${idem}:receive` : undefined,
             meta: { quantity, price, charmExp: newCharmExp, charmLevel: receiver.charmLevel, receiverCurrency: currency },
           },
@@ -1770,8 +1813,8 @@ app.post('/api/gifts/send', writeLimiter, requireAuth, async (req, res) => {
             amount: total,
             balanceAfter: newReceiverCoins,
             counterpartyUid: fromUid,
-            giftId: String(b.giftId || ''),
-            giftName: String(b.giftName || ''),
+            giftId: giftDocId,
+            giftName: giftDisplayName,
             idempotencyKey: idem ? `${idem}:receive_coins` : undefined,
             meta: { quantity, price, giftCurrency: currency, source: 'gift' },
           });
@@ -6403,6 +6446,238 @@ app.delete('/api/admin/withdrawals/:id', requireAdmin, async (req, res) => {
     if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
     const d = await Withdrawal.deleteOne({ withdrawalId: id });
     res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GIFTS — server-side catalogue (price/active authoritative) + admin CRUD
+// ---------------------------------------------------------------------------
+const GIFT_ADMIN_FIELDS = ['emoji', 'name', 'price', 'category', 'order', 'minVipLevel', 'isGlobalBroadcast', 'isWeeklyStar', 'active', 'luckyWinChance', 'luckyMaxMultiplier', 'svgaUrl', 'lottieUrl', 'audioUrl', 'animationUrl'];
+function giftFieldValue(k, raw) {
+  if (['active', 'isGlobalBroadcast', 'isWeeklyStar'].includes(k)) return raw === true || raw === 'true';
+  if (['price', 'order', 'minVipLevel', 'luckyWinChance', 'luckyMaxMultiplier'].includes(k)) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) throw httpError(400, `invalid ${k}`);
+    return Math.trunc(n);
+  }
+  const v = String(raw === undefined || raw === null ? '' : raw);
+  const lim = k === 'name' ? 100 : k === 'category' ? 40 : k === 'emoji' ? 20 : 4000;
+  if (v.length > lim) throw httpError(400, `${k} too long`);
+  return v;
+}
+function giftPublic(doc) {
+  const out = simplePublic(doc);
+  out.id = out.giftId || out.id || '';
+  return out;
+}
+app.get('/api/gifts', async (_req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = await Gift.find({ active: { $ne: false } }).sort({ order: 1, name: 1 }).limit(500).lean();
+    res.json({ ok: true, count: rows.length, gifts: rows.map(giftPublic) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.get('/api/admin/gifts', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 500, 1), 1000);
+    const rows = await Gift.find({}).sort({ order: 1, name: 1 }).limit(limit).lean();
+    res.json({ ok: true, count: rows.length, gifts: rows.map(giftPublic) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/admin/gifts', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const now = new Date();
+    const set = { giftId: momentRandomId(), createdAt: now, updatedAt: now, createdBy: (req.user && req.user.uid) || 'admin_key' };
+    for (const k of Object.keys(b)) {
+      if (!GIFT_ADMIN_FIELDS.includes(k)) return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+      set[k] = giftFieldValue(k, b[k]);
+    }
+    if (!String(set.name || '').trim()) return res.status(400).json({ ok: false, error: 'name required' });
+    if (!(Number(set.price) > 0)) return res.status(400).json({ ok: false, error: 'price must be > 0' });
+    if (set.active === undefined) set.active = true;
+    if (set.order === undefined) set.order = 0;
+    const doc = new Gift(set);
+    await doc.save();
+    const fields = {};
+    for (const [k, v] of Object.entries(set)) {
+      if (k === 'giftId') continue;
+      fields[k] = v instanceof Date ? v.toISOString() : v;
+    }
+    res.json({ ok: true, id: set.giftId, fields, gift: giftPublic(doc) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.patch('/api/admin/gifts/:giftId', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.giftId || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid giftId' });
+    const b = req.body || {};
+    const keys = Object.keys(b);
+    if (!keys.length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    const set = { updatedAt: new Date() };
+    for (const k of keys) {
+      if (!GIFT_ADMIN_FIELDS.includes(k)) return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+      set[k] = giftFieldValue(k, b[k]);
+    }
+    if ('price' in set && !(Number(set.price) > 0)) return res.status(400).json({ ok: false, error: 'price must be > 0' });
+    if ('name' in set && !String(set.name || '').trim()) return res.status(400).json({ ok: false, error: 'name required' });
+    const doc = await Gift.findOneAndUpdate({ giftId: id }, { $set: set }, { new: true, lean: true });
+    if (!doc) return res.status(404).json({ ok: false, error: 'gift not found' });
+    const fields = {};
+    for (const [k, v] of Object.entries(set)) fields[k] = v instanceof Date ? v.toISOString() : v;
+    res.json({ ok: true, id, fields, gift: giftPublic(doc) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.delete('/api/admin/gifts/:giftId', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.giftId || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid giftId' });
+    const d = await Gift.deleteOne({ giftId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/admin/gifts/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const rows = Array.isArray(b.gifts) ? b.gifts : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'gifts[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 rows per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const giftId = String(raw.giftId || raw.id || '').trim();
+      if (!giftId) continue;
+      const set = { ...raw };
+      delete set._id; delete set.id; delete set.giftId; delete set.__v;
+      for (const dk of ['createdAt', 'updatedAt']) if (set[dk] !== undefined) set[dk] = set[dk] ? (cpDate(set[dk]) || null) : null;
+      if (set.price !== undefined) set.price = Math.trunc(Number(set.price) || 0);
+      if (set.active === undefined) set.active = true;
+      await Gift.findOneAndUpdate({ giftId }, { $set: set, $setOnInsert: { giftId } }, { upsert: true, setDefaultsOnInsert: true, runValidators: false });
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ADMIN STAFF — DB-backed admin accounts (admins/{uid}, active=true) + import
+// ---------------------------------------------------------------------------
+const STAFF_ROLES = ['super_admin', 'moderator', 'finance', 'support', 'admin'];
+app.get('/api/admin/staff', requireAdmin, async (_req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const rows = await AdminUser.find({}).sort({ createdAt: 1 }).limit(200).lean();
+    res.json({ ok: true, count: rows.length, staff: rows.map((r) => ({ ...simplePublic(r), id: r.uid })) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/admin/staff', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const uid = String(b.uid || '').trim();
+    if (!uid || uid.length > 128) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    const role = String(b.role || 'admin').trim();
+    if (!STAFF_ROLES.includes(role)) return res.status(400).json({ ok: false, error: 'invalid role' });
+    const now = new Date();
+    const by = (req.user && req.user.uid) || 'admin_key';
+    const d = await AdminUser.findOneAndUpdate(
+      { uid },
+      { $set: { role, active: true, addedBy: by, updatedAt: now }, $setOnInsert: { uid, createdAt: now } },
+      { upsert: true, new: true, lean: true, setDefaultsOnInsert: true }
+    );
+    const fields = { role: d.role, active: true, addedBy: d.addedBy, createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : now.toISOString(), updatedAt: now.toISOString() };
+    res.json({ ok: true, uid, fields, admin: { ...simplePublic(d), id: uid } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.patch('/api/admin/staff/:uid', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    const b = req.body || {};
+    const set = { updatedAt: new Date() };
+    if (b.role !== undefined) {
+      const role = String(b.role || '').trim();
+      if (!STAFF_ROLES.includes(role)) return res.status(400).json({ ok: false, error: 'invalid role' });
+      set.role = role;
+    }
+    if (b.active !== undefined) {
+      if (typeof b.active !== 'boolean') return res.status(400).json({ ok: false, error: 'active must be boolean' });
+      if (b.active === false && req.user && req.user.uid === uid && !isAdminUid(uid) && !isAdminEmail(req.user.email)) {
+        return res.status(400).json({ ok: false, error: 'cannot deactivate your own admin access' });
+      }
+      set.active = b.active;
+    }
+    if (Object.keys(set).length === 1) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    const d = await AdminUser.findOneAndUpdate({ uid }, { $set: set }, { new: true, lean: true });
+    if (!d) return res.status(404).json({ ok: false, error: 'admin not found' });
+    const fields = {};
+    for (const [k, v] of Object.entries(set)) fields[k] = v instanceof Date ? v.toISOString() : v;
+    res.json({ ok: true, uid, fields, admin: { ...simplePublic(d), id: uid } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.delete('/api/admin/staff/:uid', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) return res.status(400).json({ ok: false, error: 'invalid uid' });
+    if (req.user && req.user.uid === uid && !isAdminUid(uid) && !isAdminEmail(req.user.email)) {
+      return res.status(400).json({ ok: false, error: 'cannot remove your own admin access' });
+    }
+    const d = await AdminUser.deleteOne({ uid });
+    if (!d || !d.deletedCount) return res.status(404).json({ ok: false, error: 'admin not found' });
+    res.json({ ok: true, uid, deleted: 1 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/admin/staff/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const rows = Array.isArray(b.staff) ? b.staff : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'staff[] required' });
+    if (rows.length > 500) return res.status(400).json({ ok: false, error: 'max 500 rows per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const uid = String(raw.uid || raw.id || '').trim();
+      if (!uid) continue;
+      const set = {
+        role: STAFF_ROLES.includes(String(raw.role || '')) ? String(raw.role) : 'admin',
+        active: raw.active !== false,
+        addedBy: String(raw.addedBy || ''),
+      };
+      for (const dk of ['createdAt', 'updatedAt']) if (raw[dk] !== undefined) set[dk] = cpDate(raw[dk]) || new Date();
+      await AdminUser.findOneAndUpdate({ uid }, { $set: set, $setOnInsert: { uid, createdAt: new Date() } }, { upsert: true, setDefaultsOnInsert: true, runValidators: false });
+      updated++;
+    }
+    res.json({ ok: true, updated });
   } catch (err) {
     respondError(res, err);
   }
