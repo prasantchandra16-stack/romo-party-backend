@@ -605,6 +605,17 @@ const adminUserSchema = new mongoose.Schema(
 );
 const AdminUser = mongoose.models.AdminUser || mongoose.model('AdminUser', adminUserSchema);
 
+const entryMockupSchema = new mongoose.Schema(
+  { docId: { type: String, required: true, unique: true, index: true } },
+  { collection: 'config', strict: false, minimize: false }
+);
+const EntryMockup = mongoose.models.EntryMockup || mongoose.model('EntryMockup', entryMockupSchema);
+const vipDecorSchema = new mongoose.Schema(
+  { decorId: { type: String, required: true, unique: true, index: true } },
+  { collection: 'vip_decorations', strict: false, minimize: false }
+);
+const VipDecor = mongoose.models.VipDecor || mongoose.model('VipDecor', vipDecorSchema);
+
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -6679,6 +6690,101 @@ app.post('/api/admin/staff/import', requireAdmin, async (req, res) => {
       updated++;
     }
     res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Flutter admin config — entry mockup (config/entry_mockup) + VIP decorations
+// ---------------------------------------------------------------------------
+const ENTRY_MOCKUP_BOOL_FIELDS = ['enabled', 'textBelow', 'showBadge', 'nameInSvg'];
+const ENTRY_MOCKUP_NUM_FIELDS = ['scale', 'yOffset'];
+const ENTRY_MOCKUP_STRING_FIELDS = ['clip'];
+const VIP_DECOR_TYPES = ['frame', 'bubble', 'card', 'entry', 'roomframe', 'tag'];
+
+app.get('/api/admin/entry-mockup', requireAdmin, async (_req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const doc = await EntryMockup.findOne({ docId: 'entry_mockup' }).lean();
+    const fields = {};
+    if (doc) for (const k of [...ENTRY_MOCKUP_BOOL_FIELDS, ...ENTRY_MOCKUP_NUM_FIELDS, ...ENTRY_MOCKUP_STRING_FIELDS, 'updatedAt']) if (doc[k] !== undefined) fields[k] = doc[k] instanceof Date ? doc[k].toISOString() : doc[k];
+    res.json({ ok: true, docId: 'entry_mockup', fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.put('/api/admin/entry-mockup', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const keys = Object.keys(b);
+    if (!keys.length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    const set = { updatedAt: new Date() };
+    for (const k of keys) {
+      if (ENTRY_MOCKUP_BOOL_FIELDS.includes(k)) {
+        if (typeof b[k] !== 'boolean') return res.status(400).json({ ok: false, error: `${k} must be boolean` });
+        set[k] = b[k];
+      } else if (ENTRY_MOCKUP_NUM_FIELDS.includes(k)) {
+        const n = Number(b[k]);
+        if (!Number.isFinite(n)) return res.status(400).json({ ok: false, error: `invalid ${k}` });
+        if (k === 'scale' && (n < 0.2 || n > 5)) return res.status(400).json({ ok: false, error: 'scale out of range' });
+        if (k === 'yOffset' && (n < -500 || n > 500)) return res.status(400).json({ ok: false, error: 'yOffset out of range' });
+        set[k] = n;
+      } else if (ENTRY_MOCKUP_STRING_FIELDS.includes(k)) {
+        const v = String(b[k] === undefined || b[k] === null ? '' : b[k]);
+        if (v.length > 20) return res.status(400).json({ ok: false, error: `${k} too long` });
+        set[k] = v;
+      } else {
+        return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+      }
+    }
+    const doc = await EntryMockup.findOneAndUpdate({ docId: 'entry_mockup' }, { $set: set, $setOnInsert: { docId: 'entry_mockup' } }, { upsert: true, new: true, lean: true, setDefaultsOnInsert: true });
+    const fields = {};
+    for (const [k, v] of Object.entries(set)) fields[k] = v instanceof Date ? v.toISOString() : v;
+    res.json({ ok: true, docId: 'entry_mockup', fields, doc: { ...simplePublic(doc), id: 'entry_mockup' } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.get('/api/admin/vip-decor/:tier', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const tier = Math.trunc(Number(req.params.tier));
+    if (!Number.isFinite(tier) || tier < 1 || tier > 8) return res.status(400).json({ ok: false, error: 'tier must be 1..8' });
+    const decorId = `vip_${tier}`;
+    const doc = await VipDecor.findOne({ decorId }).lean();
+    const fields = {};
+    if (doc) for (const k of ['s1_art', 's1_label', 's1_type', 's2_art', 's2_label', 's2_type', 'updatedAt']) if (doc[k] !== undefined) fields[k] = doc[k] instanceof Date ? doc[k].toISOString() : doc[k];
+    res.json({ ok: true, tier, decorId, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.put('/api/admin/vip-decor/:tier', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const tier = Math.trunc(Number(req.params.tier));
+    if (!Number.isFinite(tier) || tier < 1 || tier > 8) return res.status(400).json({ ok: false, error: 'tier must be 1..8' });
+    const b = req.body || {};
+    const keys = Object.keys(b);
+    if (!keys.length) return res.status(400).json({ ok: false, error: 'nothing to update' });
+    const allowed = ['s1_art', 's1_label', 's1_type', 's2_art', 's2_label', 's2_type'];
+    const set = { updatedAt: new Date() };
+    for (const k of keys) {
+      if (!allowed.includes(k)) return res.status(400).json({ ok: false, error: `field not allowed: ${k}` });
+      const v = String(b[k] === undefined || b[k] === null ? '' : b[k]);
+      if (k.endsWith('_type') && v && !VIP_DECOR_TYPES.includes(v)) return res.status(400).json({ ok: false, error: 'invalid decoration type' });
+      if (k.endsWith('_art') && v.length > 4000) return res.status(400).json({ ok: false, error: 'art url too long' });
+      if (k.endsWith('_label') && v.length > 120) return res.status(400).json({ ok: false, error: 'label too long' });
+      set[k] = v;
+    }
+    const decorId = `vip_${tier}`;
+    const doc = await VipDecor.findOneAndUpdate({ decorId }, { $set: set, $setOnInsert: { decorId } }, { upsert: true, new: true, lean: true, setDefaultsOnInsert: true });
+    const fields = {};
+    for (const [k, v] of Object.entries(set)) fields[k] = v instanceof Date ? v.toISOString() : v;
+    res.json({ ok: true, tier, decorId, fields, doc: { ...simplePublic(doc), id: decorId } });
   } catch (err) {
     respondError(res, err);
   }
