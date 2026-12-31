@@ -6674,7 +6674,8 @@ app.post('/api/admin/staff/import', requireAdmin, async (req, res) => {
         addedBy: String(raw.addedBy || ''),
       };
       for (const dk of ['createdAt', 'updatedAt']) if (raw[dk] !== undefined) set[dk] = cpDate(raw[dk]) || new Date();
-      await AdminUser.findOneAndUpdate({ uid }, { $set: set, $setOnInsert: { uid, createdAt: new Date() } }, { upsert: true, setDefaultsOnInsert: true, runValidators: false });
+      if (!set.createdAt) set.createdAt = new Date();
+      await AdminUser.findOneAndUpdate({ uid }, { $set: set, $setOnInsert: { uid } }, { upsert: true, setDefaultsOnInsert: true, runValidators: false });
       updated++;
     }
     res.json({ ok: true, updated });
