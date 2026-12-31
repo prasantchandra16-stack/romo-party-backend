@@ -560,6 +560,29 @@ const BdApplication = mongoose.models.BdApplication || mongoose.model('BdApplica
 const AgencyRequest = mongoose.models.AgencyRequest || mongoose.model('AgencyRequest', agencyRequestSchema);
 const BanAppeal = mongoose.models.BanAppeal || mongoose.model('BanAppeal', banAppealSchema);
 const AdminLog = mongoose.models.AdminLog || mongoose.model('AdminLog', adminLogSchema);
+const rankPayoutSchema = new mongoose.Schema(
+  {
+    payoutKey: { type: String, required: true, unique: true, index: true },
+    tab: { type: Number, default: 0 },
+    period: { type: Number, default: 0 },
+    total: { type: Number, default: 0 },
+    paidAt: { type: Date, default: Date.now, index: true },
+    paidBy: { type: String, default: '' },
+  },
+  { collection: 'rank_payouts', strict: false, minimize: false }
+);
+const RankPayout = mongoose.models.RankPayout || mongoose.model('RankPayout', rankPayoutSchema);
+const withdrawalSchema = new mongoose.Schema(
+  {
+    withdrawalId: { type: String, required: true, unique: true, index: true },
+    uid: { type: String, index: true },
+    status: { type: String, default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now, index: true },
+  },
+  { collection: 'withdrawals', strict: false, minimize: false }
+);
+const Withdrawal = mongoose.models.Withdrawal || mongoose.model('Withdrawal', withdrawalSchema);
+
 const CURRENCIES = ['coins', 'diamonds', 'vCoins'];
 const ACTIVE_EXP_DAILY_CAP = 200;
 
@@ -830,7 +853,7 @@ const PROFILE_STRING_LIMITS = {
   vipTag: 80,
   vipEntry: 80,
   vipRoomFrame: 80,
-  entryBanner: 80,
+  entryBanner: 4000000,
   frameId: 120,
 };
 const PROFILE_DELETE_FIELDS = ['avatarFrame', 'chatBubble', 'entryEffect', 'rideEffect', 'entryMessage', 'vipFrameThumb', 'frameId', 'itemExpiry', 'frameExpiresAt', 'entryExpiresAt'];
@@ -885,9 +908,13 @@ app.patch('/api/users/me/profile', writeLimiter, requireAuth, async (req, res) =
             updates.dob = d;
           }
         } else if (k === 'age') {
-          const n = Number(raw);
-          if (!Number.isFinite(n) || n < 1 || n > 150) throw httpError(400, 'invalid age');
-          updates.age = n;
+          if (raw === null || raw === '') {
+            updates.age = null;
+          } else {
+            const n = Number(raw);
+            if (!Number.isFinite(n) || n < 1 || n > 150) throw httpError(400, 'invalid age');
+            updates.age = n;
+          }
         } else if (k === 'itemInventory') {
           if (raw && typeof raw === 'object' && !Array.isArray(raw)) updates.itemInventory = raw;
           else throw httpError(400, 'itemInventory must be a VIP flag object');
@@ -2240,6 +2267,42 @@ app.post('/api/applications', writeLimiter, requireAuth, async (req, res) => {
     const mirrorFields = { uid: me, status: 'pending', createdAt: out.createdAt };
     for (const k of cfg.fields) if (out[k] !== undefined) mirrorFields[k] = out[k];
     res.json({ ok: true, id, application: out, fields: mirrorFields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// BD — assigned BD accepts/rejects an agency request before admin review
+// ---------------------------------------------------------------------------
+app.post('/api/bd/agency-requests/:id/decide', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const me = req.user.uid;
+    const status = String((req.body || {}).status || '').trim();
+    if (!['bd_accepted', 'bd_rejected'].includes(status)) {
+      return res.status(400).json({ ok: false, error: 'status must be bd_accepted or bd_rejected' });
+    }
+    const out = await runTx(async (session) => {
+      const doc = await AgencyRequest.findOne({ applicationId: id }).session(session);
+      if (!doc) throw httpError(404, 'agency request not found');
+      const admin = isAdminUid(me) || isAdminEmail(req.user.email);
+      if (String(doc.bdUid || '') !== me && !admin) throw httpError(403, 'not assigned to this BD');
+      if (['approved', 'rejected'].includes(String(doc.status || ''))) throw httpError(409, 'already reviewed by admin');
+      const now = new Date();
+      doc.set({ status, bdAcceptedAt: now, bdUid: String(doc.bdUid || me), updatedAt: now });
+      await doc.save({ session });
+      return { doc, now };
+    });
+    const fields = {
+      status,
+      bdAcceptedAt: out.now.toISOString(),
+      bdUid: String(out.doc.bdUid || me),
+      updatedAt: out.now.toISOString(),
+    };
+    res.json({ ok: true, id, fields, application: appPublic(out.doc, 'agency') });
   } catch (err) {
     respondError(res, err);
   }
@@ -6136,6 +6199,210 @@ app.delete('/api/admin/users/:uid', requireAdmin, async (req, res) => {
     if (req.user && req.user.uid === uid) return res.status(400).json({ ok: false, error: 'cannot delete your own account' });
     const d = await User.deleteOne({ uid });
     res.json({ ok: true, uid, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ADMIN — rank payouts (atomic, idempotent key) + withdrawals state machine
+// ---------------------------------------------------------------------------
+app.get('/api/admin/rank-payouts', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 40, 1), 200);
+    const rows = await RankPayout.find({}).sort({ paidAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, count: rows.length, payouts: rows.map((r) => ({ ...simplePublic(r), id: r.payoutKey })) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/rank-payouts/pay', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const key = String(b.key || '').trim();
+    if (!key || key.length > 120 || /[\x00-\x1f\x7f]/.test(key)) return res.status(400).json({ ok: false, error: 'invalid key' });
+    const tab = Math.trunc(Number(b.tab) || 0);
+    const period = Math.trunc(Number(b.period) || 0);
+    if (tab < 0 || tab > 3 || period < 0 || period > 2) return res.status(400).json({ ok: false, error: 'invalid tab/period' });
+    const winnersRaw = Array.isArray(b.winners) ? b.winners : [];
+    if (!winnersRaw.length) return res.status(400).json({ ok: false, error: 'winners[] required' });
+    if (winnersRaw.length > 20) return res.status(400).json({ ok: false, error: 'too many winners' });
+    const winners = [];
+    for (const raw of winnersRaw) {
+      const uid = String((raw && raw.uid) || '').trim();
+      if (!uid) return res.status(400).json({ ok: false, error: 'winners uid required' });
+      const amt = Math.trunc(Number(raw.coins));
+      if (!Number.isFinite(amt) || amt <= 0 || amt > 100000000) {
+        return res.status(400).json({ ok: false, error: `invalid coins for ${uid}` });
+      }
+      if (winners.some((w) => w.uid === uid)) return res.status(400).json({ ok: false, error: 'duplicate winner uid' });
+      winners.push({ uid, name: String(raw.name || uid).slice(0, 80), coins: amt });
+    }
+    const out = await runTx(async (session) => {
+      const now = new Date();
+      const existing = await RankPayout.findOne({ payoutKey: key }).session(session);
+      if (existing) throw httpError(409, 'rank payout already paid for this key');
+      const paidBy = (req.user && req.user.uid) || 'admin_key';
+      const payouts = [];
+      const txRows = [];
+      let total = 0;
+      for (const w of winners) {
+        const u = await User.findOne({ uid: w.uid }).session(session);
+        if (!u) throw httpError(404, `user not found: ${w.uid}`);
+        const oldCoins = Math.trunc(Number(u.coins) || 0);
+        const newCoins = oldCoins + w.coins;
+        u.set({ coins: newCoins, updatedAt: now });
+        await u.save({ session });
+        total += w.coins;
+        payouts.push({ uid: w.uid, name: w.name, awarded: w.coins, coins: newCoins, balanceAfter: newCoins });
+        txRows.push({
+          uid: w.uid, type: 'rank_payout', currency: 'coins', amount: w.coins, balanceAfter: newCoins,
+          idempotencyKey: `rank_payout:${key}:${w.uid}`, meta: { key, tab, period, rank: payouts.length },
+        });
+      }
+      const doc = new RankPayout({ payoutKey: key, tab, period, winners, total, paidAt: now, paidBy });
+      await doc.save({ session });
+      if (txRows.length) await Transaction.create(txRows, { session, ordered: true });
+      return { now, payouts, total, winners, paidBy };
+    });
+    const paidAt = out.now.toISOString();
+    const fields = { tab, period, winners: out.winners, total: out.total, paidAt, paidBy: out.paidBy };
+    res.json({ ok: true, key, total: out.total, payouts: out.payouts, paidAt, fields });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/rank-payouts/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const rows = Array.isArray(b.payouts) ? b.payouts : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'payouts[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 rows per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const payoutKey = String(raw.payoutKey || raw.id || '').trim();
+      if (!payoutKey) continue;
+      const set = { ...raw };
+      delete set._id; delete set.id; delete set.payoutKey; delete set.__v;
+      if (set.tab !== undefined) set.tab = Math.trunc(Number(set.tab) || 0);
+      if (set.period !== undefined) set.period = Math.trunc(Number(set.period) || 0);
+      if (set.total !== undefined) set.total = Number(set.total) || 0;
+      if (Array.isArray(set.winners)) {
+        set.winners = set.winners.map((w) => ({ uid: String((w && w.uid) || ''), name: String((w && w.name) || ''), coins: Number((w && w.coins) || 0) }));
+      }
+      set.paidAt = cpDate(raw.paidAt) || new Date();
+      await RankPayout.findOneAndUpdate(
+        { payoutKey },
+        { $set: set, $setOnInsert: { payoutKey } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/rank-payouts/:key', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const key = String(req.params.key || '').trim();
+    if (!key) return res.status(400).json({ ok: false, error: 'invalid key' });
+    const d = await RankPayout.deleteOne({ payoutKey: key });
+    res.json({ ok: true, key, deleted: (d && d.deletedCount) || 0 });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.get('/api/admin/withdrawals', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 150, 1), 500);
+    const status = String(req.query.status || '').trim();
+    const filter = status ? { status } : {};
+    const rows = await Withdrawal.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, count: rows.length, withdrawals: rows.map((r) => ({ ...simplePublic(r), id: r.withdrawalId })) });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/withdrawals/:id/decide', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const target = String((req.body || {}).status || '').trim();
+    if (!['paid', 'rejected'].includes(target)) return res.status(400).json({ ok: false, error: 'status must be paid or rejected' });
+    const out = await runTx(async (session) => {
+      const doc = await Withdrawal.findOne({ withdrawalId: id }).session(session);
+      if (!doc) throw httpError(404, 'withdrawal not found');
+      const cur = String(doc.status || 'pending');
+      if (cur !== 'pending') throw httpError(409, `withdrawal already ${cur}`);
+      const now = new Date();
+      const handledBy = (req.user && req.user.uid) || 'admin_key';
+      doc.set({ status: target, handledAt: now, handledBy, updatedAt: now });
+      await doc.save({ session });
+      return { doc, now, handledBy };
+    });
+    const fields = {
+      status: target,
+      handledAt: out.now.toISOString(),
+      handledBy: out.handledBy,
+      updatedAt: out.now.toISOString(),
+    };
+    res.json({ ok: true, id, fields, withdrawal: { ...simplePublic(out.doc), id } });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.post('/api/admin/withdrawals/import', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const b = req.body || {};
+    const rows = Array.isArray(b.withdrawals) ? b.withdrawals : [];
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'withdrawals[] required' });
+    if (rows.length > 1000) return res.status(400).json({ ok: false, error: 'max 1000 rows per import' });
+    let updated = 0;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const withdrawalId = String(raw.withdrawalId || raw.id || '').trim();
+      if (!withdrawalId) continue;
+      const set = { ...raw };
+      delete set._id; delete set.id; delete set.withdrawalId; delete set.__v;
+      for (const k of ['createdAt', 'updatedAt', 'handledAt']) {
+        if (set[k] !== undefined) set[k] = set[k] ? (cpDate(set[k]) || null) : null;
+      }
+      if (!set.status) set.status = 'pending';
+      await Withdrawal.findOneAndUpdate(
+        { withdrawalId },
+        { $set: set, $setOnInsert: { withdrawalId } },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: false }
+      );
+      updated++;
+    }
+    res.json({ ok: true, updated });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+app.delete('/api/admin/withdrawals/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const d = await Withdrawal.deleteOne({ withdrawalId: id });
+    res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
   } catch (err) {
     respondError(res, err);
   }
