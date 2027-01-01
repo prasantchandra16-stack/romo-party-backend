@@ -124,6 +124,81 @@ function levelFromExp(exp, thresholds) {
   return lo;
 }
 
+// ---------------------------------------------------------------------------
+// Withdrawal payout fees (admin-configurable per payout method).
+//
+// fee: { type: 'none' | 'percent' | 'flat', value, minFee, maxFee }
+//   percent -> value is a percentage of the gross INR payout
+//   flat    -> value is a fixed INR amount
+//   minFee / maxFee are INR bounds; 0 or missing means "no bound".
+// The fee is DEDUCTED from the payout (never charged as extra Diamonds).
+// ---------------------------------------------------------------------------
+const WITHDRAW_FEE_TYPES = Object.freeze(['none', 'percent', 'flat']);
+const WITHDRAW_FEE_DEFAULT = Object.freeze({ type: 'none', value: 0, minFee: 0, maxFee: 0 });
+const WITHDRAW_FEE_LIMITS = Object.freeze({
+  percentMax: 99.99,
+  flatMax: 1000000,
+  boundMax: 1000000,
+});
+
+/** Round a monetary value to 2 decimals (INR paise). Matches admin/app Math.round(x*100)/100. */
+function roundInr(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+/**
+ * Normalize any fee value (DB config, admin input default, method object) to
+ * { type, value, minFee, maxFee }. Missing or invalid -> all-free { none }. Always
+ * returns a fresh object, so callers can store/attach it without mutating inputs.
+ */
+function normalizeWithdrawFee(raw) {
+  const free = () => ({ ...WITHDRAW_FEE_DEFAULT });
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return free();
+  const type = String(raw.type == null ? '' : raw.type).trim().toLowerCase();
+  if (!WITHDRAW_FEE_TYPES.includes(type) || type === 'none') return free();
+  const read = (v) => {
+    if (v === undefined || v === null || v === '') return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : NaN;
+  };
+  const value = read(raw.value);
+  const minFee = read(raw.minFee);
+  const maxFee = read(raw.maxFee);
+  if (!Number.isFinite(value) || !Number.isFinite(minFee) || !Number.isFinite(maxFee)) return free();
+  if (type === 'percent' && value > WITHDRAW_FEE_LIMITS.percentMax) return free();
+  if (type === 'flat' && value > WITHDRAW_FEE_LIMITS.flatMax) return free();
+  if (minFee > WITHDRAW_FEE_LIMITS.boundMax || maxFee > WITHDRAW_FEE_LIMITS.boundMax) return free();
+  if (minFee > 0 && maxFee > 0 && maxFee < minFee) return free();
+  return { type, value, minFee, maxFee };
+}
+
+/**
+ * Compute the payout fee for a GROSS INR amount.
+ * Order: fee = round2(percent of gross | flat value) -> apply minFee floor ->
+ * apply maxFee cap -> cap at gross -> netInr = round2(gross - fee).
+ * `feeInr` is never negative and never exceeds `gross`; gross is floored at 0.
+ */
+function computeWithdrawFee(grossInr, rawFee) {
+  const fee = normalizeWithdrawFee(rawFee);
+  const gross = Math.max(0, roundInr(grossInr));
+  let feeInr = 0;
+  if (fee.type === 'percent') feeInr = roundInr((gross * fee.value) / 100);
+  else if (fee.type === 'flat') feeInr = roundInr(fee.value);
+  if (fee.minFee > 0) feeInr = Math.max(feeInr, fee.minFee);
+  if (fee.maxFee > 0) feeInr = Math.min(feeInr, fee.maxFee);
+  feeInr = Math.min(feeInr, gross);
+  if (!(feeInr > 0)) feeInr = 0;
+  const netInr = roundInr(Math.max(0, gross - feeInr));
+  return {
+    type: fee.type,
+    value: fee.value,
+    minFee: fee.minFee,
+    maxFee: fee.maxFee,
+    feeInr,
+    netInr,
+  };
+}
+
 module.exports = {
   DEFAULT_ACTIVE_RULES,
   TASK_CONFIG_KEY,
@@ -133,4 +208,10 @@ module.exports = {
   mergeActiveRules,
   calcActiveTaskGain,
   levelFromExp,
+  WITHDRAW_FEE_TYPES,
+  WITHDRAW_FEE_DEFAULT,
+  WITHDRAW_FEE_LIMITS,
+  roundInr,
+  normalizeWithdrawFee,
+  computeWithdrawFee,
 };

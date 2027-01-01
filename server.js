@@ -27,6 +27,8 @@ const {
   mergeActiveRules,
   calcActiveTaskGain,
   levelFromExp,
+  normalizeWithdrawFee,
+  computeWithdrawFee,
 } = require('./src/rules');
 const LEVEL_THRESHOLDS = require('./src/level_thresholds.json');
 
@@ -1339,6 +1341,22 @@ const WITHDRAW_CONFIG_DEFAULT = {
   ...WITHDRAW_DEFAULTS,
   countries: DEFAULT_WITHDRAW_COUNTRIES,
 };
+// Attach a normalized fee to every method and always return fresh country /
+// method objects so the shared W_* constants and defaults are never mutated.
+function normalizeWithdrawCountries(list) {
+  const rows = Array.isArray(list) ? list : [];
+  return rows.map((country) => {
+    if (!country || typeof country !== 'object' || Array.isArray(country)) return country;
+    const methods = Array.isArray(country.methods) ? country.methods : [];
+    return {
+      ...country,
+      methods: methods.map((m) => {
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return m;
+        return { ...m, fee: normalizeWithdrawFee(m.fee) };
+      }),
+    };
+  });
+}
 function normalizeWithdrawConfig(doc) {
   const c = doc && typeof doc === 'object' ? doc : {};
   const base = WITHDRAW_CONFIG_DEFAULT;
@@ -1346,7 +1364,8 @@ function normalizeWithdrawConfig(doc) {
   let minDiamonds = Number(c.minDiamonds) > 0 ? Math.trunc(Number(c.minDiamonds)) : base.minDiamonds;
   let maxDiamonds = Number(c.maxDiamonds) > 0 ? Math.trunc(Number(c.maxDiamonds)) : base.maxDiamonds;
   if (maxDiamonds < minDiamonds) maxDiamonds = minDiamonds;
-  const countries = Array.isArray(c.countries) && c.countries.length ? c.countries : base.countries;
+  const rawCountries = Array.isArray(c.countries) && c.countries.length ? c.countries : base.countries;
+  const countries = normalizeWithdrawCountries(rawCountries);
   return { baseCurrency: 'INR', symbol: '₹', diamondsPerRupee, minDiamonds, maxDiamonds, countries };
 }
 async function loadWithdrawConfig() {
@@ -1377,7 +1396,7 @@ function withdrawRules(cfg) {
     maxDiamonds: c.maxDiamonds,
     minInr: c.minDiamonds / c.diamondsPerRupee,
     maxInr: c.maxDiamonds / c.diamondsPerRupee,
-    countries: c.countries,
+    countries: normalizeWithdrawCountries(c.countries),
   };
 }
 function diamondsToInr(d, cfg) {
@@ -1396,6 +1415,10 @@ function withdrawalPublic(w) {
     diamonds: Number(w.diamonds) || 0,
     amountInr: Number(w.amountInr ?? w.amount ?? 0) || 0,
     amountLocal: Number(w.amountLocal ?? w.amountInr ?? w.amount ?? 0) || 0,
+    feeInr: Number(w.feeInr) || 0,
+    netInr: Number(w.netInr ?? w.amountInr ?? w.amount ?? 0) || 0,
+    feeType: ['none', 'percent', 'flat'].includes(w.feeType) ? w.feeType : 'none',
+    feeValue: Number(w.feeValue) || 0,
     currency: w.currency || 'INR',
     country: w.country || 'IN',
     countryName: w.countryName || 'India',
@@ -1436,6 +1459,7 @@ function validateWithdrawAccount(cfg, countryCode, methodType, account) {
     methodType: m.type,
     method: m.label,
     methodKind: m.kind,
+    fee: normalizeWithdrawFee(m.fee),
   };
   if (m.kind === 'upi') {
     const upiId = String(a.upiId || '').trim();
@@ -1549,7 +1573,11 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
     if (countryCode === 'IN' && methodType === 'bank') methodType = 'bank_in';
     const payout = validateWithdrawAccount(cfg, countryCode, methodType, b.account);
     const amountInr = diamondsToInr(diamonds, cfg);
-    const amountLocal = roundLocal(amountInr * payout.rate, payout.decimals);
+    // Fee is deducted from the gross INR payout (never extra Diamonds).
+    const feeCalc = computeWithdrawFee(amountInr, payout.fee);
+    const feeInr = feeCalc.feeInr;
+    const netInr = feeCalc.netInr;
+    const amountLocal = roundLocal(netInr * payout.rate, payout.decimals);
 
     const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
     if (prev) {
@@ -1564,6 +1592,9 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
         wallet: topupWalletSnapshot(cur),
         rules: withdrawRules(cfg),
       });
+    }
+    if (netInr <= 0) {
+      return res.status(400).json({ ok: false, error: 'payout amount is zero after fee' });
     }
 
     let out;
@@ -1587,6 +1618,12 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
               amount: amountLocal,
               amountLocal,
               amountInr,
+              feeInr,
+              netInr,
+              feeType: feeCalc.type,
+              feeValue: feeCalc.value,
+              feeMin: feeCalc.minFee,
+              feeMax: feeCalc.maxFee,
               currency: payout.currency,
               country: payout.country,
               countryName: payout.countryName,
@@ -1622,6 +1659,8 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
                 withdrawalId,
                 diamonds,
                 amountInr,
+                feeInr,
+                netInr,
                 amountLocal,
                 currency: payout.currency,
                 country: payout.country,
@@ -1666,6 +1705,33 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
 // ---------------------------------------------------------------------------
 // ADMIN — withdrawal config (countries, local rates, methods, limits)
 // ---------------------------------------------------------------------------
+// Admin input is strict: an invalid fee rejects the whole config with 400
+// (whereas normalizeWithdrawFee() is lenient and falls back to free on read).
+function sanitizeWithdrawFeeInput(raw, where) {
+  const free = { type: 'none', value: 0, minFee: 0, maxFee: 0 };
+  if (raw === undefined || raw === null) return free;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw httpError(400, `${where}: fee must be an object`);
+  const rawType = raw.type === undefined || raw.type === null ? '' : String(raw.type).trim().toLowerCase();
+  if (!rawType || rawType === 'none') return free;
+  if (rawType !== 'percent' && rawType !== 'flat') {
+    throw httpError(400, `${where}: fee.type must be none, percent or flat`);
+  }
+  const read = (v, label, max) => {
+    if (v === undefined || v === null || v === '') return 0;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0 || n > max) {
+      throw httpError(400, `${where}: fee.${label} must be a number between 0 and ${max}`);
+    }
+    return n;
+  };
+  const value = read(raw.value, 'value', rawType === 'percent' ? 99.99 : 1000000);
+  const minFee = read(raw.minFee, 'minFee', 1000000);
+  const maxFee = read(raw.maxFee, 'maxFee', 1000000);
+  if (minFee > 0 && maxFee > 0 && maxFee < minFee) {
+    throw httpError(400, `${where}: fee.maxFee must be greater than or equal to fee.minFee`);
+  }
+  return { type: rawType, value, minFee, maxFee };
+}
 function sanitizeWithdrawConfigInput(body) {
   const b = body && typeof body === 'object' ? body : {};
   const diamondsPerRupee = Number(b.diamondsPerRupee);
@@ -1722,6 +1788,7 @@ function sanitizeWithdrawConfigInput(body) {
         method.hint = String(rm.hint || '').trim().slice(0, 40);
         method.mode = ['phone', 'digits', 'text'].includes(String(rm.mode || '')) ? String(rm.mode) : 'phone';
       }
+      method.fee = sanitizeWithdrawFeeInput(rm.fee, `country ${code}/${type}`);
       methods.push(method);
     }
     out.push({ code, name, flag, currency, rate, decimals, methods });
