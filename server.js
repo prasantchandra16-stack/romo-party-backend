@@ -583,6 +583,22 @@ const withdrawalSchema = new mongoose.Schema(
 );
 const Withdrawal = mongoose.models.Withdrawal || mongoose.model('Withdrawal', withdrawalSchema);
 
+// Admin-editable payout config (countries, local rates, methods, limits).
+const withdrawConfigSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true, unique: true, index: true },
+    diamondsPerRupee: Number,
+    minDiamonds: Number,
+    maxDiamonds: Number,
+    countries: [mongoose.Schema.Types.Mixed],
+    updatedAt: Date,
+    updatedBy: String,
+  },
+  { collection: 'withdraw_config', strict: false, minimize: false }
+);
+const WithdrawConfig =
+  mongoose.models.WithdrawConfig || mongoose.model('WithdrawConfig', withdrawConfigSchema);
+
 const giftSchema = new mongoose.Schema(
   {
     giftId: { type: String, required: true, unique: true, index: true },
@@ -1135,9 +1151,8 @@ app.get('/api/me/transactions', requireAuth, async (req, res) => {
 // Admin payout (web panel) marks it paid, or rejects it — a rejected app
 // request refunds the held Diamonds in the same transaction.
 // ---------------------------------------------------------------------------
-const WITHDRAW_DIAMONDS_PER_RUPEE = 100; // 100 Diamonds = ₹1 (base INR value)
-const WITHDRAW_MIN_DIAMONDS = 10000; // ₹100
-const WITHDRAW_MAX_DIAMONDS = 200000; // ₹2,000 per request
+// Defaults only — DB `withdraw_config` (admin panel → Withdrawal Config) overrides.
+const WITHDRAW_DEFAULTS = { diamondsPerRupee: 100, minDiamonds: 10000, maxDiamonds: 200000 };
 
 // Payout countries (Asia) + local methods. `rate` = local currency units per
 // 1 INR (approx FX snapshot; copied onto each request). Wallets/banks are all
@@ -1151,7 +1166,7 @@ function walletMethod(type, label, field, hint, mode = 'phone') {
 function payoutCountry(code, name, flag, currency, rate, decimals, methods) {
   return { code, name, flag, currency, rate, decimals, methods };
 }
-const WITHDRAW_COUNTRIES = [
+const DEFAULT_WITHDRAW_COUNTRIES = [
   // South Asia
   payoutCountry('IN', 'India', '🇮🇳', 'INR', 1, 2, [W_UPI, W_BANK_IN]),
   payoutCountry('PK', 'Pakistan', '🇵🇰', 'PKR', 2.948672, 2, [
@@ -1318,21 +1333,56 @@ const WITHDRAW_COUNTRIES = [
     W_BANK_INTL,
   ]),
 ];
-function withdrawRules() {
+const WITHDRAW_CONFIG_DEFAULT = {
+  baseCurrency: 'INR',
+  symbol: '₹',
+  ...WITHDRAW_DEFAULTS,
+  countries: DEFAULT_WITHDRAW_COUNTRIES,
+};
+function normalizeWithdrawConfig(doc) {
+  const c = doc && typeof doc === 'object' ? doc : {};
+  const base = WITHDRAW_CONFIG_DEFAULT;
+  const diamondsPerRupee = Number(c.diamondsPerRupee) > 0 ? Number(c.diamondsPerRupee) : base.diamondsPerRupee;
+  let minDiamonds = Number(c.minDiamonds) > 0 ? Math.trunc(Number(c.minDiamonds)) : base.minDiamonds;
+  let maxDiamonds = Number(c.maxDiamonds) > 0 ? Math.trunc(Number(c.maxDiamonds)) : base.maxDiamonds;
+  if (maxDiamonds < minDiamonds) maxDiamonds = minDiamonds;
+  const countries = Array.isArray(c.countries) && c.countries.length ? c.countries : base.countries;
+  return { baseCurrency: 'INR', symbol: '₹', diamondsPerRupee, minDiamonds, maxDiamonds, countries };
+}
+async function loadWithdrawConfig() {
+  try {
+    const doc = await WithdrawConfig.findOne({ key: 'withdrawals' }).lean();
+    if (doc && Array.isArray(doc.countries) && doc.countries.length) {
+      return {
+        config: normalizeWithdrawConfig(doc),
+        source: 'db',
+        updatedAt: doc.updatedAt || null,
+        updatedBy: doc.updatedBy || '',
+      };
+    }
+  } catch (_) {}
+  return { config: normalizeWithdrawConfig(null), source: 'default', updatedAt: null, updatedBy: '' };
+}
+async function getWithdrawConfig() {
+  return (await loadWithdrawConfig()).config;
+}
+function withdrawRules(cfg) {
+  const c = cfg || WITHDRAW_CONFIG_DEFAULT;
   return {
-    baseCurrency: 'INR',
-    currency: 'INR',
-    symbol: '₹',
-    diamondsPerRupee: WITHDRAW_DIAMONDS_PER_RUPEE,
-    minDiamonds: WITHDRAW_MIN_DIAMONDS,
-    maxDiamonds: WITHDRAW_MAX_DIAMONDS,
-    minInr: WITHDRAW_MIN_DIAMONDS / WITHDRAW_DIAMONDS_PER_RUPEE,
-    maxInr: WITHDRAW_MAX_DIAMONDS / WITHDRAW_DIAMONDS_PER_RUPEE,
-    countries: WITHDRAW_COUNTRIES,
+    baseCurrency: c.baseCurrency || 'INR',
+    currency: c.baseCurrency || 'INR',
+    symbol: c.symbol || '₹',
+    diamondsPerRupee: c.diamondsPerRupee,
+    minDiamonds: c.minDiamonds,
+    maxDiamonds: c.maxDiamonds,
+    minInr: c.minDiamonds / c.diamondsPerRupee,
+    maxInr: c.maxDiamonds / c.diamondsPerRupee,
+    countries: c.countries,
   };
 }
-function diamondsToInr(d) {
-  return Math.round((Number(d) / WITHDRAW_DIAMONDS_PER_RUPEE) * 100) / 100;
+function diamondsToInr(d, cfg) {
+  const rate = (cfg && Number(cfg.diamondsPerRupee)) || WITHDRAW_DEFAULTS.diamondsPerRupee;
+  return Math.round((Number(d) / rate) * 100) / 100;
 }
 function roundLocal(value, decimals) {
   const d = Math.max(0, Math.min(6, Number(decimals) || 0));
@@ -1366,9 +1416,12 @@ function maskTail(value) {
   if (!s) return '••••';
   return '••••' + s.slice(-4);
 }
-function validateWithdrawAccount(countryCode, methodType, account) {
+function validateWithdrawAccount(cfg, countryCode, methodType, account) {
   const code = String(countryCode || '').trim().toUpperCase();
-  const c = WITHDRAW_COUNTRIES.find((x) => x.code === code);
+  const list = cfg && Array.isArray(cfg.countries) && cfg.countries.length
+    ? cfg.countries
+    : WITHDRAW_CONFIG_DEFAULT.countries;
+  const c = list.find((x) => x.code === code);
   if (!c) throw httpError(400, 'unsupported payout country');
   const m = c.methods.find((x) => x.type === String(methodType || '').trim().toLowerCase());
   if (!m) throw httpError(400, 'unsupported payout method for this country');
@@ -1439,6 +1492,7 @@ app.get('/api/me/withdrawals', requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
     const uid = req.user.uid;
+    const cfg = await getWithdrawConfig();
     const [user, rows] = await Promise.all([
       User.findOne({ uid }).lean(),
       Withdrawal.find({ uid }).sort({ createdAt: -1 }).limit(50).lean(),
@@ -1454,14 +1508,14 @@ app.get('/api/me/withdrawals', requireAuth, async (req, res) => {
     const withdrawableDiamonds = Number(user.diamonds) || 0;
     res.json({
       ok: true,
-      rules: withdrawRules(),
+      rules: withdrawRules(cfg),
       summary: {
         withdrawableDiamonds,
-        withdrawableInr: diamondsToInr(withdrawableDiamonds),
+        withdrawableInr: diamondsToInr(withdrawableDiamonds, cfg),
         pendingDiamonds,
-        pendingInr: diamondsToInr(pendingDiamonds),
+        pendingInr: diamondsToInr(pendingDiamonds, cfg),
         paidDiamonds,
-        paidOutInr: diamondsToInr(paidDiamonds),
+        paidOutInr: diamondsToInr(paidDiamonds, cfg),
       },
       withdrawals: rows.map(withdrawalPublic),
     });
@@ -1473,16 +1527,17 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
   try {
     if (!requireDb(res)) return;
     const uid = req.user.uid;
+    const cfg = await getWithdrawConfig();
     const b = req.body || {};
     const diamonds = Number(b.diamonds);
     if (!Number.isSafeInteger(diamonds) || diamonds <= 0) {
       return res.status(400).json({ ok: false, error: 'diamonds must be a positive integer' });
     }
-    if (diamonds < WITHDRAW_MIN_DIAMONDS) {
-      return res.status(400).json({ ok: false, error: `minimum withdrawal is ${WITHDRAW_MIN_DIAMONDS} diamonds` });
+    if (diamonds < cfg.minDiamonds) {
+      return res.status(400).json({ ok: false, error: `minimum withdrawal is ${cfg.minDiamonds} diamonds` });
     }
-    if (diamonds > WITHDRAW_MAX_DIAMONDS) {
-      return res.status(400).json({ ok: false, error: `maximum per request is ${WITHDRAW_MAX_DIAMONDS} diamonds` });
+    if (diamonds > cfg.maxDiamonds) {
+      return res.status(400).json({ ok: false, error: `maximum per request is ${cfg.maxDiamonds} diamonds` });
     }
     const idem = String(b.idempotencyKey || '').trim();
     if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
@@ -1492,8 +1547,8 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
     const countryCode = String(b.country || 'IN').trim().toUpperCase();
     let methodType = String(b.method || '').trim().toLowerCase();
     if (countryCode === 'IN' && methodType === 'bank') methodType = 'bank_in';
-    const payout = validateWithdrawAccount(countryCode, methodType, b.account);
-    const amountInr = diamondsToInr(diamonds);
+    const payout = validateWithdrawAccount(cfg, countryCode, methodType, b.account);
+    const amountInr = diamondsToInr(diamonds, cfg);
     const amountLocal = roundLocal(amountInr * payout.rate, payout.decimals);
 
     const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
@@ -1507,7 +1562,7 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
         duplicate: true,
         withdrawal: wd ? withdrawalPublic(wd) : null,
         wallet: topupWalletSnapshot(cur),
-        rules: withdrawRules(),
+        rules: withdrawRules(cfg),
       });
     }
 
@@ -1591,7 +1646,7 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
           withdrawal: wd ? withdrawalPublic(wd) : null,
           transaction: previous,
           wallet: topupWalletSnapshot(cur),
-          rules: withdrawRules(),
+          rules: withdrawRules(cfg),
         });
       }
       throw e;
@@ -1601,8 +1656,115 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
       withdrawal: withdrawalPublic(out.withdrawal),
       transaction: out.transaction,
       wallet: out.wallet,
-      rules: withdrawRules(),
+      rules: withdrawRules(cfg),
     });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ADMIN — withdrawal config (countries, local rates, methods, limits)
+// ---------------------------------------------------------------------------
+function sanitizeWithdrawConfigInput(body) {
+  const b = body && typeof body === 'object' ? body : {};
+  const diamondsPerRupee = Number(b.diamondsPerRupee);
+  const minDiamonds = Number(b.minDiamonds);
+  const maxDiamonds = Number(b.maxDiamonds);
+  if (!Number.isSafeInteger(diamondsPerRupee) || diamondsPerRupee <= 0 || diamondsPerRupee > 1000000) {
+    throw httpError(400, 'diamondsPerRupee must be a positive integer');
+  }
+  if (!Number.isSafeInteger(minDiamonds) || minDiamonds <= 0) throw httpError(400, 'minDiamonds must be a positive integer');
+  if (!Number.isSafeInteger(maxDiamonds) || maxDiamonds < minDiamonds) throw httpError(400, 'maxDiamonds must be an integer >= minDiamonds');
+  if (maxDiamonds > 1000000000) throw httpError(400, 'maxDiamonds is too large');
+  const rows = Array.isArray(b.countries) ? b.countries : [];
+  if (!rows.length) throw httpError(400, 'at least one country is required');
+  if (rows.length > 200) throw httpError(400, 'too many countries (max 200)');
+  const seenCodes = new Set();
+  const out = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw httpError(400, 'invalid country row');
+    const code = String(raw.code || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) throw httpError(400, `country code must be 2 letters: ${code || '(empty)'}`);
+    if (seenCodes.has(code)) throw httpError(400, `duplicate country code: ${code}`);
+    seenCodes.add(code);
+    const name = String(raw.name || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+    if (name.length < 2) throw httpError(400, `country ${code}: name required`);
+    const flag = String(raw.flag || '').trim().slice(0, 8) || '🏳️';
+    const currency = String(raw.currency || '').trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(currency)) throw httpError(400, `country ${code}: currency must be 3 letters`);
+    const rate = Number(raw.rate);
+    if (!Number.isFinite(rate) || rate <= 0 || rate > 1000000) throw httpError(400, `country ${code}: rate must be > 0`);
+    const decRaw = Number(raw.decimals);
+    const decimals = Number.isInteger(decRaw) ? Math.max(0, Math.min(4, decRaw)) : 2;
+    const rawMethods = Array.isArray(raw.methods) ? raw.methods : [];
+    if (!rawMethods.length) throw httpError(400, `country ${code}: at least one payout method required`);
+    if (rawMethods.length > 12) throw httpError(400, `country ${code}: too many methods (max 12)`);
+    const seenTypes = new Set();
+    const methods = [];
+    for (const rm of rawMethods) {
+      if (!rm || typeof rm !== 'object' || Array.isArray(rm)) throw httpError(400, `country ${code}: invalid method row`);
+      const type = String(rm.type || '').trim().toLowerCase();
+      if (!/^[a-z0-9_]{2,30}$/.test(type)) throw httpError(400, `country ${code}: method type must be 2-30 lowercase letters, digits or _`);
+      if (seenTypes.has(type)) throw httpError(400, `country ${code}: duplicate method type ${type}`);
+      seenTypes.add(type);
+      const label = String(rm.label || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+      if (label.length < 2) throw httpError(400, `country ${code}/${type}: label required`);
+      const kind = String(rm.kind || '').trim().toLowerCase();
+      if (!['upi', 'wallet', 'bank_in', 'bank_intl'].includes(kind)) {
+        throw httpError(400, `country ${code}/${type}: kind must be upi, wallet, bank_in or bank_intl`);
+      }
+      const method = { type, label, kind };
+      if (kind === 'wallet') {
+        const field = String(rm.field || '').trim().slice(0, 60);
+        if (field.length < 2) throw httpError(400, `country ${code}/${type}: wallet field label required`);
+        method.field = field;
+        method.hint = String(rm.hint || '').trim().slice(0, 40);
+        method.mode = ['phone', 'digits', 'text'].includes(String(rm.mode || '')) ? String(rm.mode) : 'phone';
+      }
+      methods.push(method);
+    }
+    out.push({ code, name, flag, currency, rate, decimals, methods });
+  }
+  return { baseCurrency: 'INR', symbol: '₹', diamondsPerRupee, minDiamonds, maxDiamonds, countries: out };
+}
+app.get('/api/admin/withdraw-config', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const out = await loadWithdrawConfig();
+    res.json({ ok: true, config: out.config, source: out.source, updatedAt: out.updatedAt, updatedBy: out.updatedBy });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.put('/api/admin/withdraw-config', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const cfg = sanitizeWithdrawConfigInput(req.body);
+    const updatedBy = (req.user && req.user.uid) || 'admin_key';
+    const now = new Date();
+    await WithdrawConfig.findOneAndUpdate(
+      { key: 'withdrawals' },
+      { $set: { key: 'withdrawals', ...cfg, updatedAt: now, updatedBy } },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    res.json({ ok: true, config: cfg, source: 'db', updatedAt: now.toISOString(), updatedBy });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/admin/withdraw-config/reset', requireAdmin, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const updatedBy = (req.user && req.user.uid) || 'admin_key';
+    const now = new Date();
+    const cfg = normalizeWithdrawConfig(WITHDRAW_CONFIG_DEFAULT);
+    await WithdrawConfig.findOneAndUpdate(
+      { key: 'withdrawals' },
+      { $set: { key: 'withdrawals', ...cfg, updatedAt: now, updatedBy } },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    res.json({ ok: true, config: cfg, source: 'default', updatedAt: now.toISOString(), updatedBy });
   } catch (err) {
     respondError(res, err);
   }
