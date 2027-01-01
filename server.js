@@ -1135,11 +1135,192 @@ app.get('/api/me/transactions', requireAuth, async (req, res) => {
 // Admin payout (web panel) marks it paid, or rejects it — a rejected app
 // request refunds the held Diamonds in the same transaction.
 // ---------------------------------------------------------------------------
-const WITHDRAW_DIAMONDS_PER_RUPEE = 100; // 100 Diamonds = ₹1
+const WITHDRAW_DIAMONDS_PER_RUPEE = 100; // 100 Diamonds = ₹1 (base INR value)
 const WITHDRAW_MIN_DIAMONDS = 10000; // ₹100
 const WITHDRAW_MAX_DIAMONDS = 200000; // ₹2,000 per request
+
+// Payout countries (Asia) + local methods. `rate` = local currency units per
+// 1 INR (approx FX snapshot; copied onto each request). Wallets/banks are all
+// paid out manually after admin verification.
+const W_BANK_IN = { type: 'bank_in', label: 'Bank transfer', kind: 'bank_in' };
+const W_BANK_INTL = { type: 'bank_intl', label: 'Bank transfer', kind: 'bank_intl' };
+const W_UPI = { type: 'upi', label: 'UPI', kind: 'upi' };
+function walletMethod(type, label, field, hint, mode = 'phone') {
+  return { type, label, kind: 'wallet', field, hint, mode };
+}
+function payoutCountry(code, name, flag, currency, rate, decimals, methods) {
+  return { code, name, flag, currency, rate, decimals, methods };
+}
+const WITHDRAW_COUNTRIES = [
+  // South Asia
+  payoutCountry('IN', 'India', '🇮🇳', 'INR', 1, 2, [W_UPI, W_BANK_IN]),
+  payoutCountry('PK', 'Pakistan', '🇵🇰', 'PKR', 2.948672, 2, [
+    walletMethod('jazzcash', 'JazzCash', 'JazzCash mobile number', '03XX XXXXXXX'),
+    walletMethod('easypaisa', 'EasyPaisa', 'EasyPaisa mobile number', '03XX XXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('BD', 'Bangladesh', '🇧🇩', 'BDT', 1.338033, 2, [
+    walletMethod('bkash', 'bKash', 'bKash mobile number', '01XXXXXXXXX'),
+    walletMethod('nagad', 'Nagad', 'Nagad mobile number', '01XXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('NP', 'Nepal', '🇳🇵', 'NPR', 1.6, 2, [
+    walletMethod('esewa', 'eSewa', 'eSewa mobile number', '98XXXXXXXX'),
+    walletMethod('khalti', 'Khalti', 'Khalti mobile number', '98XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('LK', 'Sri Lanka', '🇱🇰', 'LKR', 3.573671, 2, [
+    walletMethod('ezcash', 'eZ Cash', 'eZ Cash mobile number', '07XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('MV', 'Maldives', '🇲🇻', 'MVR', 0.165065, 2, [W_BANK_INTL]),
+  payoutCountry('BT', 'Bhutan', '🇧🇹', 'BTN', 1, 2, [W_BANK_INTL]),
+  // Southeast Asia
+  payoutCountry('ID', 'Indonesia', '🇮🇩', 'IDR', 197.744584, 0, [
+    walletMethod('gopay', 'GoPay', 'GoPay mobile number', '08XXXXXXXXXX'),
+    walletMethod('ovo', 'OVO', 'OVO mobile number', '08XXXXXXXXXX'),
+    walletMethod('dana', 'DANA', 'DANA mobile number', '08XXXXXXXXXX'),
+    walletMethod('shopeepay', 'ShopeePay', 'ShopeePay mobile number', '08XXXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('MY', 'Malaysia', '🇲🇾', 'MYR', 0.044661, 2, [
+    walletMethod('tng', "Touch 'n Go eWallet", "Touch 'n Go mobile number", '01X-XXXXXXX'),
+    walletMethod('grabpay', 'GrabPay', 'GrabPay mobile number', '01X-XXXXXXX'),
+    walletMethod('boost', 'Boost', 'Boost mobile number', '01X-XXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('PH', 'Philippines', '🇵🇭', 'PHP', 0.686873, 2, [
+    walletMethod('gcash', 'GCash', 'GCash mobile number', '09XXXXXXXXX'),
+    walletMethod('maya', 'Maya', 'Maya mobile number', '09XXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('VN', 'Vietnam', '🇻🇳', 'VND', 277.730468, 0, [
+    walletMethod('momo', 'MoMo', 'MoMo mobile number', '0XXXXXXXXX'),
+    walletMethod('zalopay', 'ZaloPay', 'ZaloPay mobile number', '0XXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('TH', 'Thailand', '🇹🇭', 'THB', 0.364011, 2, [
+    walletMethod('promptpay', 'PromptPay', 'PromptPay ID (mobile / national ID)', '08XXXXXXXX or 13-digit ID', 'digits'),
+    walletMethod('truemoney', 'TrueMoney', 'TrueMoney mobile number', '0XXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('SG', 'Singapore', '🇸🇬', 'SGD', 0.013931, 2, [
+    walletMethod('paynow', 'PayNow', 'PayNow mobile / UEN', 'Mobile number or UEN', 'text'),
+    walletMethod('grabpay', 'GrabPay', 'GrabPay mobile number', '+65XXXXXXXX', 'phone'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('KH', 'Cambodia', '🇰🇭', 'KHR', 43.513158, 0, [
+    walletMethod('abapay', 'ABA Pay', 'ABA Pay mobile number', '0XXXXXXXX'),
+    walletMethod('wing', 'Wing', 'Wing mobile number', '0XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('LA', 'Laos', '🇱🇦', 'LAK', 239.890169, 0, [W_BANK_INTL]),
+  payoutCountry('BN', 'Brunei', '🇧🇳', 'BND', 0.013931, 2, [W_BANK_INTL]),
+  payoutCountry('MM', 'Myanmar', '🇲🇲', 'MMK', 22.426915, 0, [
+    walletMethod('kbzpay', 'KBZPay', 'KBZPay mobile number', '09XXXXXXXXX'),
+    walletMethod('wavepay', 'WavePay', 'WavePay mobile number', '09XXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('TL', 'Timor-Leste', '🇹🇱', 'USD', 0.010681, 2, [W_BANK_INTL]),
+  // East Asia
+  payoutCountry('CN', 'China', '🇨🇳', 'CNY', 0.071129, 2, [
+    walletMethod('alipay', 'Alipay', 'Alipay account ID', 'Mobile number or email', 'text'),
+    walletMethod('wechatpay', 'WeChat Pay', 'WeChat ID / mobile number', 'WeChat ID or phone', 'text'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('JP', 'Japan', '🇯🇵', 'JPY', 1.739264, 0, [
+    walletMethod('paypay', 'PayPay', 'PayPay ID (mobile / email)', 'Phone or email', 'text'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('KR', 'South Korea', '🇰🇷', 'KRW', 14.203389, 0, [
+    walletMethod('kakaopay', 'KakaoPay', 'KakaoPay mobile number', '010-XXXX-XXXX'),
+    walletMethod('naverpay', 'Naver Pay', 'Naver Pay ID / mobile number', 'Naver ID or phone', 'text'),
+    walletMethod('toss', 'Toss', 'Toss mobile number', '010-XXXX-XXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('HK', 'Hong Kong', '🇭🇰', 'HKD', 0.083836, 2, [
+    walletMethod('payme', 'PayMe', 'PayMe mobile number', '+852 XXXX XXXX'),
+    walletMethod('alipayhk', 'AlipayHK', 'AlipayHK account ID', 'Mobile number or email', 'text'),
+    walletMethod('fps', 'FPS', 'FPS ID (mobile / email / FPS ID)', 'Phone, email or FPS ID', 'text'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('TW', 'Taiwan', '🇹🇼', 'TWD', 0.354041, 2, [
+    walletMethod('linepay', 'LINE Pay', 'LINE Pay ID (mobile / email)', 'Phone or email', 'text'),
+    walletMethod('jkopay', 'JKOPAY', 'JKOPAY mobile number', '09XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('MO', 'Macau', '🇲🇴', 'MOP', 0.086351, 2, [
+    walletMethod('mpay', 'MPay', 'MPay mobile number', '+853 XXXX XXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('MN', 'Mongolia', '🇲🇳', 'MNT', 38.412871, 0, [
+    walletMethod('qpay', 'QPay', 'QPay mobile number', '+976 XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  // Central Asia
+  payoutCountry('KZ', 'Kazakhstan', '🇰🇿', 'KZT', 4.841714, 0, [
+    walletMethod('kaspi', 'Kaspi.kz', 'Kaspi.kz mobile number', '+7XXXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('UZ', 'Uzbekistan', '🇺🇿', 'UZS', 131.804448, 0, [
+    walletMethod('click', 'Click', 'Click mobile number', '+998XXXXXXXXX'),
+    walletMethod('payme', 'Payme', 'Payme mobile number', '+998XXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('KG', 'Kyrgyzstan', '🇰🇬', 'KGS', 0.934038, 0, [W_BANK_INTL]),
+  payoutCountry('TJ', 'Tajikistan', '🇹🇯', 'TJS', 0.099065, 2, [W_BANK_INTL]),
+  payoutCountry('TM', 'Turkmenistan', '🇹🇲', 'TMT', 0.037446, 2, [W_BANK_INTL]),
+  // West Asia / Middle East
+  payoutCountry('SA', 'Saudi Arabia', '🇸🇦', 'SAR', 0.040053, 2, [
+    walletMethod('stcpay', 'STC Pay', 'STC Pay mobile number', '+9665XXXXXXXX'),
+    walletMethod('urpay', 'urpay', 'urpay mobile number', '+9665XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('AE', 'United Arab Emirates', '🇦🇪', 'AED', 0.039225, 2, [
+    walletMethod('careempay', 'Careem Pay', 'Careem Pay mobile number', '+9715XXXXXXXX'),
+    walletMethod('eandmoney', 'e& money', 'e& money mobile number', '+9715XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('QA', 'Qatar', '🇶🇦', 'QAR', 0.038878, 2, [
+    walletMethod('ooredoomoney', 'Ooredoo Money', 'Ooredoo Money mobile number', '+974XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('KW', 'Kuwait', '🇰🇼', 'KWD', 0.003342, 3, [W_BANK_INTL]),
+  payoutCountry('BH', 'Bahrain', '🇧🇭', 'BHD', 0.004016, 3, [
+    walletMethod('benefitpay', 'BenefitPay', 'BenefitPay mobile number', '+973XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('OM', 'Oman', '🇴🇲', 'OMR', 0.004107, 3, [W_BANK_INTL]),
+  payoutCountry('JO', 'Jordan', '🇯🇴', 'JOD', 0.007573, 2, [
+    walletMethod('zaincash', 'Zain Cash', 'Zain Cash mobile number', '+9627XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('LB', 'Lebanon', '🇱🇧', 'LBP', 955.92, 0, [
+    walletMethod('whish', 'Whish Money', 'Whish Money mobile number', '+961XXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('IQ', 'Iraq', '🇮🇶', 'IQD', 16.131707, 0, [
+    walletMethod('zaincash', 'Zain Cash', 'Zain Cash mobile number', '+9647XXXXXXXXX'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('TR', 'Turkey', '🇹🇷', 'TRY', 0.554739, 2, [
+    walletMethod('papara', 'Papara', 'Papara account number / mobile', 'Papara number or phone', 'text'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('GE', 'Georgia', '🇬🇪', 'GEL', 0.027615, 2, [W_BANK_INTL]),
+  payoutCountry('AM', 'Armenia', '🇦🇲', 'AMD', 3.813153, 2, [
+    walletMethod('idram', 'Idram', 'Idram account / mobile', 'Idram ID or phone', 'text'),
+    W_BANK_INTL,
+  ]),
+  payoutCountry('AZ', 'Azerbaijan', '🇦🇿', 'AZN', 0.01817, 2, [W_BANK_INTL]),
+  payoutCountry('IL', 'Israel', '🇮🇱', 'ILS', 0.036054, 2, [
+    walletMethod('bit', 'Bit', 'Bit mobile number', '05X-XXXXXXX'),
+    W_BANK_INTL,
+  ]),
+];
 function withdrawRules() {
   return {
+    baseCurrency: 'INR',
     currency: 'INR',
     symbol: '₹',
     diamondsPerRupee: WITHDRAW_DIAMONDS_PER_RUPEE,
@@ -1147,11 +1328,16 @@ function withdrawRules() {
     maxDiamonds: WITHDRAW_MAX_DIAMONDS,
     minInr: WITHDRAW_MIN_DIAMONDS / WITHDRAW_DIAMONDS_PER_RUPEE,
     maxInr: WITHDRAW_MAX_DIAMONDS / WITHDRAW_DIAMONDS_PER_RUPEE,
-    methods: ['upi', 'bank'],
+    countries: WITHDRAW_COUNTRIES,
   };
 }
 function diamondsToInr(d) {
   return Math.round((Number(d) / WITHDRAW_DIAMONDS_PER_RUPEE) * 100) / 100;
+}
+function roundLocal(value, decimals) {
+  const d = Math.max(0, Math.min(6, Number(decimals) || 0));
+  const f = Math.pow(10, d);
+  return Math.round((Number(value) || 0) * f) / f;
 }
 function withdrawalPublic(w) {
   return {
@@ -1159,28 +1345,66 @@ function withdrawalPublic(w) {
     status: w.status || 'pending',
     diamonds: Number(w.diamonds) || 0,
     amountInr: Number(w.amountInr ?? w.amount ?? 0) || 0,
+    amountLocal: Number(w.amountLocal ?? w.amountInr ?? w.amount ?? 0) || 0,
+    currency: w.currency || 'INR',
+    country: w.country || 'IN',
+    countryName: w.countryName || 'India',
+    flag: w.flag || '🇮🇳',
+    rate: Number(w.rate) || 1,
+    decimals: Number.isFinite(Number(w.decimals)) ? Number(w.decimals) : 2,
     method: w.method || '',
     methodType: w.methodType || '',
+    methodKind: w.methodKind || '',
     accountMasked: w.accountMasked || '',
     createdAt: w.createdAt || null,
     handledAt: w.handledAt || null,
     refunded: w.refunded === true,
   };
 }
-function validateWithdrawAccount(method, account) {
-  const m = String(method || '').trim().toLowerCase();
+function maskTail(value) {
+  const s = String(value || '').replace(/[^a-zA-Z0-9]/g, '');
+  if (!s) return '••••';
+  return '••••' + s.slice(-4);
+}
+function validateWithdrawAccount(countryCode, methodType, account) {
+  const code = String(countryCode || '').trim().toUpperCase();
+  const c = WITHDRAW_COUNTRIES.find((x) => x.code === code);
+  if (!c) throw httpError(400, 'unsupported payout country');
+  const m = c.methods.find((x) => x.type === String(methodType || '').trim().toLowerCase());
+  if (!m) throw httpError(400, 'unsupported payout method for this country');
   const a = account && typeof account === 'object' && !Array.isArray(account) ? account : {};
-  if (m === 'upi') {
+  const base = {
+    country: c.code,
+    countryName: c.name,
+    flag: c.flag,
+    currency: c.currency,
+    rate: c.rate,
+    decimals: c.decimals,
+    methodType: m.type,
+    method: m.label,
+    methodKind: m.kind,
+  };
+  if (m.kind === 'upi') {
     const upiId = String(a.upiId || '').trim();
     if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(upiId)) throw httpError(400, 'valid UPI ID required');
-    return {
-      methodType: 'upi',
-      method: 'UPI',
-      account: { upiId },
-      accountMasked: upiId.replace(/^(.).*(@.*)$/, '$1***$2'),
-    };
+    return { ...base, account: { upiId }, accountMasked: upiId.replace(/^(.).*(@.*)$/, '$1***$2') };
   }
-  if (m === 'bank') {
+  if (m.kind === 'wallet') {
+    const walletId = String(a.walletId || '').trim();
+    if (m.mode === 'phone') {
+      const digits = walletId.replace(/[^\d]/g, '');
+      if (!/^\d{7,15}$/.test(digits)) throw httpError(400, 'valid mobile number required');
+      return { ...base, account: { walletId }, accountMasked: maskTail(digits) };
+    }
+    if (m.mode === 'digits') {
+      const digits = walletId.replace(/[^\d]/g, '');
+      if (!/^\d{10,20}$/.test(digits)) throw httpError(400, 'valid wallet ID required');
+      return { ...base, account: { walletId }, accountMasked: maskTail(digits) };
+    }
+    if (!/^[a-zA-Z0-9._@+\- ]{4,64}$/.test(walletId)) throw httpError(400, 'valid wallet ID required');
+    return { ...base, account: { walletId }, accountMasked: maskTail(walletId) };
+  }
+  if (m.kind === 'bank_in') {
     const holderName = String(a.holderName || '').trim().replace(/\s+/g, ' ');
     const accountNumber = String(a.accountNumber || '').replace(/\s+/g, '');
     const ifsc = String(a.ifsc || '').trim().toUpperCase();
@@ -1188,13 +1412,25 @@ function validateWithdrawAccount(method, account) {
     if (!/^\d{9,18}$/.test(accountNumber)) throw httpError(400, 'valid account number required');
     if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) throw httpError(400, 'valid IFSC required');
     return {
-      methodType: 'bank',
-      method: 'Bank transfer',
+      ...base,
       account: { holderName, accountNumber, ifsc },
       accountMasked: `••••${accountNumber.slice(-4)} · ${ifsc}`,
     };
   }
-  throw httpError(400, 'method must be upi or bank');
+  // Generic international bank transfer (IBAN / local account + optional SWIFT).
+  const holderName = String(a.holderName || '').trim().replace(/\s+/g, ' ');
+  const bankName = String(a.bankName || '').trim().replace(/\s+/g, ' ');
+  const accountNumber = String(a.accountNumber || '').replace(/[\s-]/g, '').toUpperCase();
+  const swift = String(a.swift || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (holderName.length < 2 || holderName.length > 60) throw httpError(400, 'account holder name required');
+  if (bankName.length > 60) throw httpError(400, 'bank name too long');
+  if (!/^[A-Z0-9]{6,34}$/.test(accountNumber)) throw httpError(400, 'valid account number / IBAN required');
+  if (swift && !/^[A-Z0-9]{8}([A-Z0-9]{3})?$/.test(swift)) throw httpError(400, 'valid SWIFT / BIC required');
+  return {
+    ...base,
+    account: { holderName, bankName, accountNumber, swift },
+    accountMasked: `••••${accountNumber.slice(-4)}${swift ? ` · ${swift}` : ''}`,
+  };
 }
 function newWithdrawalId() {
   return `WD${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -1251,8 +1487,14 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
     const idem = String(b.idempotencyKey || '').trim();
     if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
     const idemKey = `${idem}:withdraw`;
-    const payout = validateWithdrawAccount(b.method, b.account);
+    // Backward compatible with the first release (no country, method "bank" =
+    // India bank). New clients send country + country-specific method type.
+    const countryCode = String(b.country || 'IN').trim().toUpperCase();
+    let methodType = String(b.method || '').trim().toLowerCase();
+    if (countryCode === 'IN' && methodType === 'bank') methodType = 'bank_in';
+    const payout = validateWithdrawAccount(countryCode, methodType, b.account);
     const amountInr = diamondsToInr(diamonds);
+    const amountLocal = roundLocal(amountInr * payout.rate, payout.decimals);
 
     const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
     if (prev) {
@@ -1287,11 +1529,18 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
               uid,
               status: 'pending',
               diamonds,
-              amount: amountInr,
+              amount: amountLocal,
+              amountLocal,
               amountInr,
-              currency: 'INR',
+              currency: payout.currency,
+              country: payout.country,
+              countryName: payout.countryName,
+              flag: payout.flag,
+              rate: payout.rate,
+              decimals: payout.decimals,
               method: payout.method,
               methodType: payout.methodType,
+              methodKind: payout.methodKind,
               account: payout.account,
               accountMasked: payout.accountMasked,
               name: u.name || '',
@@ -1314,7 +1563,15 @@ app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
               amount: -diamonds,
               balanceAfter: u.diamonds,
               idempotencyKey: idemKey,
-              meta: { withdrawalId, diamonds, amountInr, method: payout.methodType },
+              meta: {
+                withdrawalId,
+                diamonds,
+                amountInr,
+                amountLocal,
+                currency: payout.currency,
+                country: payout.country,
+                method: payout.methodType,
+              },
             },
           ],
           { session, ordered: true }
