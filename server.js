@@ -1096,6 +1096,38 @@ app.get('/api/me', requireAuth, async (req, res) => {
   }
 });
 
+// Logged-in user's own wallet activity (self only, latest first).
+// Internal bookkeeping (idempotencyKey, ref, counterpartyUid, adminUid) is
+// never exposed to the client.
+app.get('/api/me/transactions', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 60, 1), 100);
+    const rows = await Transaction.find({ uid: req.user.uid })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
+    const transactions = rows.map((t) => {
+      const meta = t.meta && typeof t.meta === 'object' ? { ...t.meta } : undefined;
+      if (meta) delete meta.adminUid;
+      return {
+        id: String(t._id),
+        type: t.type || '',
+        currency: t.currency || '',
+        amount: Number(t.amount) || 0,
+        balanceAfter: t.balanceAfter === undefined ? null : Number(t.balanceAfter),
+        giftName: t.giftName || '',
+        planId: t.planId || '',
+        meta,
+        createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : (t.createdAt || null),
+      };
+    });
+    res.json({ ok: true, count: transactions.length, transactions });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // WALLET
 // ---------------------------------------------------------------------------
