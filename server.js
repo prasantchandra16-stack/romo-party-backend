@@ -3123,7 +3123,7 @@ app.post('/api/rooms', writeLimiter, requireAuth, async (req, res) => {
     const lockPassword = roomText(b.lockPassword || '', 40, 'lockPassword');
     const out = await runTx(async (session) => {
       const existing = await Room.findOne({ hostId: me }).session(session);
-      if (existing) throw httpError(409, 'Aapka room already hai — "My Room" se kholo');
+      if (existing) throw httpError(409, 'You already have a room — open it from "My Room"');
       const user = await User.findOne({ uid: me }).session(session);
       const now = new Date();
       const roomId = roomRandomId();
@@ -3283,8 +3283,8 @@ app.post('/api/rooms/:roomId/seats', writeLimiter, requireAuth, async (req, res)
         const kd = await RoomKick.findOne({ kickKey: `${roomId}::${me}` }).session(session);
         if (kd) {
           const until = kd.until instanceof Date ? kd.until : new Date(kd.until || 0);
-          if (kd.ban === true) throw httpError(403, 'Aap is room se ban hain');
-          if (until.getTime() > now.getTime()) throw httpError(403, 'Aapko room se kick kiya gaya hai (15 min)');
+          if (kd.ban === true) throw httpError(403, 'You are banned from this room');
+          if (until.getTime() > now.getTime()) throw httpError(403, 'You were kicked from this room (15 min)');
         }
         const target = seats[sk.key];
         const targetUid = target && typeof target === 'object' ? String(target.uid || '') : '';
@@ -3292,7 +3292,7 @@ app.post('/api/rooms/:roomId/seats', writeLimiter, requireAuth, async (req, res)
         const perm = String(room.enterPermission || 'everyone');
         const invitedSeat = Math.trunc(Number(invites[me]) || 0);
         if (!hostOrAdmin && perm === 'invite' && invitedSeat !== sk.n) {
-          throw httpError(403, 'Sirf invited users mic le sakte hain — owner/admin invite karega');
+          throw httpError(403, 'Only invited users can take the mic — the owner/admin will invite you');
         }
         if (!hostOrAdmin && invites[`lockSeat_${sk.key}`] === true) throw httpError(403, 'Seat is locked');
         for (const [key, val] of Object.entries(seats)) {
@@ -3371,7 +3371,7 @@ app.post('/api/rooms/:roomId/seats', writeLimiter, requireAuth, async (req, res)
           const atMs = entry && entry.at ? new Date(entry.at).getTime() : 0;
           const dur = Number(entry && entry.dur) || 3000;
           const stale = !atMs || atMs + dur <= now.getTime();
-          if (targetUid !== me && !hostOrAdmin && !stale) throw httpError(403, 'permission nahi hai');
+          if (targetUid !== me && !hostOrAdmin && !stale) throw httpError(403, 'You do not have permission');
           delete fx[targetUid];
           updates.seatFx = fx;
         }
@@ -3415,7 +3415,7 @@ app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req,
       const extra = {};
       let kicked = null;
       if (action === 'mute' || action === 'unmute') {
-        if (!canRoomModerate(room, me, targetUid)) throw httpError(403, 'permission nahi hai');
+        if (!canRoomModerate(room, me, targetUid)) throw httpError(403, 'You do not have permission');
         muted[targetUid] = action === 'mute';
         updates.muted = muted;
       } else if (action === 'mute_all') {
@@ -3428,13 +3428,13 @@ app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req,
             count++;
           }
         }
-        if (!count) throw httpError(400, 'Koi seated user nahi');
+        if (!count) throw httpError(400, 'No seated users');
         updates.muted = muted;
       } else if (action === 'remove' || action === 'kick' || action === 'ban') {
         if (action === 'ban') {
-          if (!role.host) throw httpError(403, 'sirf owner ban kar sakta hai');
+          if (!role.host) throw httpError(403, 'Only the owner can ban users');
         } else if (!canRoomModerate(room, me, targetUid)) {
-          throw httpError(403, 'permission nahi hai');
+          throw httpError(403, 'You do not have permission');
         }
         let removed = 0;
         let targetName = String(b.name || '');
@@ -3469,7 +3469,7 @@ app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req,
           kicked = roomKickPublic(kd);
         }
       } else if (action === 'invite') {
-        if (!canRoomModerate(room, me, targetUid)) throw httpError(403, 'permission nahi hai');
+        if (!canRoomModerate(room, me, targetUid)) throw httpError(403, 'You do not have permission');
         const capacity = Math.min(Math.max(Math.trunc(Number(room.capacity) || 10), 1), 30);
         let free = 0;
         for (let i = 1; i <= capacity; i++) {
@@ -3478,7 +3478,7 @@ app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req,
             break;
           }
         }
-        if (!free) throw httpError(409, 'Sab seats bhare hain');
+        if (!free) throw httpError(409, 'All seats are full');
         invites[targetUid] = free;
         let moved = false;
         if (targetUid.startsWith('fake_')) {
@@ -3507,8 +3507,8 @@ app.post('/api/rooms/:roomId/moderation', writeLimiter, requireAuth, async (req,
         extra.deleted = (del && del.deletedCount) > 0;
         extra.targetUid = targetUid;
       } else if (action === 'admin_add' || action === 'admin_remove') {
-        if (!role.host) throw httpError(403, 'sirf owner admin bana/hatа sakta hai');
-        if (targetUid === String(room.hostId || '')) throw httpError(400, 'owner already host hai');
+        if (!role.host) throw httpError(403, 'Only the owner can add or remove admins');
+        if (targetUid === String(room.hostId || '')) throw httpError(400, 'The owner is already the host');
         if (action === 'admin_add') {
           if (!admins[targetUid]) {
             let nm = String(b.name || '');
@@ -3548,7 +3548,7 @@ app.post('/api/rooms/:roomId/follow', writeLimiter, requireAuth, async (req, res
         const del = await RoomFollower.deleteOne({ followKey: key }).session(session);
         return { following: false, deleted: true, removed: (del && del.deletedCount) > 0 };
       }
-      if (String(room.hostId || '') === me) throw httpError(400, 'owner apne room ko follow nahi kar sakta');
+      if (String(room.hostId || '') === me) throw httpError(400, 'The owner cannot follow their own room');
       const user = await User.findOne({ uid: me }).session(session).lean();
       const now = new Date();
       let f = await RoomFollower.findOne({ followKey: key }).session(session);
@@ -3573,7 +3573,7 @@ app.post('/api/rooms/:roomId/end', writeLimiter, requireAuth, async (req, res) =
       const now = new Date();
       const room = await loadRoomDoc(roomId, session);
       const role = roomRoleInfo(room, me);
-      if (!role.host) throw httpError(403, 'sirf room owner end kar sakta hai');
+      if (!role.host) throw httpError(403, 'Only the room owner can end the room');
       const updates = { seats: {}, muted: {}, admins: {}, invites: {}, seatFx: {}, announcement: '', listeners: 0, updatedAt: now };
       await Room.updateOne({ roomId }, { $set: updates }, { session });
       let rs = await RoomState.findOne({ roomId }).session(session);
@@ -3951,15 +3951,15 @@ app.post('/api/chats/:chatId/messages', writeLimiter, requireAuth, async (req, r
       const now = new Date();
       const target = await User.findOne({ uid: toUid }).session(session);
       if (target && Array.isArray(target.blocked) && target.blocked.map(String).includes(me)) {
-        throw httpError(403, 'User ne messages restrict kiye hain');
+        throw httpError(403, 'This user has restricted messages');
       }
       let chat = await Chat.findOne({ chatId }).session(session);
       let counter = await ChatCounter.findOne({ chatId }).session(session);
       if (chat) {
         const members = Array.isArray(chat.members) ? chat.members.map(String) : [];
         if (!members.includes(me) || !members.includes(toUid)) throw httpError(403, 'not a chat member');
-        if (chat[`blocked_${toUid}`] === true) throw httpError(403, 'Aap ko block kar diya gaya hai');
-        if (chat[`blocked_${me}`] === true) throw httpError(403, 'Aapne is user ko block kiya hua hai');
+        if (chat[`blocked_${toUid}`] === true) throw httpError(403, 'You have been blocked');
+        if (chat[`blocked_${me}`] === true) throw httpError(403, 'You have blocked this user');
       }
       if (!chat) chat = new Chat({ chatId, members: pair, createdAt: now });
       const following = target && Array.isArray(target.following) ? target.following.map(String) : [];
@@ -4022,7 +4022,7 @@ app.post('/api/inbox/:uid/messages', writeLimiter, requireAuth, async (req, res)
       try {
         const target = await User.findOne({ uid: ownerUid }).lean();
         if (target && Array.isArray(target.blocked) && target.blocked.map(String).includes(me)) {
-          return res.status(403).json({ ok: false, error: 'User ne messages restrict kiye hain' });
+          return res.status(403).json({ ok: false, error: 'This user has restricted messages' });
         }
       } catch (_) {}
     }
@@ -4596,7 +4596,7 @@ app.post('/api/cp/requests', writeLimiter, requireAuth, async (req, res) => {
     const b = req.body || {};
     const to = String(b.to || '').trim();
     if (!to) return res.status(400).json({ ok: false, error: 'to is required' });
-    if (to === me) return res.status(400).json({ ok: false, error: 'Apne aap ko request nahi bhej sakte' });
+    if (to === me) return res.status(400).json({ ok: false, error: 'You cannot send a request to yourself' });
     const myDoc = await User.findOne({ uid: me }).lean();
     const toDoc = await User.findOne({ uid: to }).lean();
     if (!toDoc) return res.status(404).json({ ok: false, error: 'user not found' });
@@ -4719,23 +4719,23 @@ app.post('/api/cp/proposals', writeLimiter, requireAuth, async (req, res) => {
     const b = req.body || {};
     const toUid = String(b.toUid || '').trim();
     if (!toUid) return res.status(400).json({ ok: false, error: 'toUid is required' });
-    if (toUid === me) return res.status(400).json({ ok: false, error: 'Apne aap ko proposal nahi bhej sakte' });
+    if (toUid === me) return res.status(400).json({ ok: false, error: 'You cannot send a proposal to yourself' });
     const out = await runTx(async (session) => {
       const myDoc = await User.findOne({ uid: me }).session(session);
       const toDoc = await User.findOne({ uid: toUid }).session(session);
       if (!myDoc || !toDoc) throw httpError(404, 'user not found');
-      if (String(myDoc.cpBondId || '') || String(myDoc.cpUid || '')) return { error: { status: 409, message: 'Aapka CP pehle se bana hua hai.' } };
-      if (String(toDoc.cpBondId || '') || String(toDoc.cpUid || '')) return { error: { status: 409, message: 'Yeh user pehle se CP mein hai.' } };
+      if (String(myDoc.cpBondId || '') || String(myDoc.cpUid || '')) return { error: { status: 409, message: 'You already have a CP.' } };
+      if (String(toDoc.cpBondId || '') || String(toDoc.cpUid || '')) return { error: { status: 409, message: 'This user already has a CP.' } };
       const now = new Date();
       const cd = cpDate(myDoc.cpCooldownUntil);
       if (cd && cd.getTime() > now.getTime()) {
         const ms = cd.getTime() - now.getTime();
         const h = Math.floor(ms / 3600000);
         const m = Math.floor(ms / 60000) % 60;
-        return { error: { status: 409, message: `Cooldown: ${h}h ${m}m baad try karein` } };
+        return { error: { status: 409, message: `Cooldown: try again in ${h}h ${m}m` } };
       }
       const dup = await CpProposal.findOne({ fromUid: me, toUid, status: 'pending', expiresAt: { $gt: now } }).session(session);
-      if (dup) return { error: { status: 409, message: 'Aap pehle se ek proposal bhej chuke hain.' } };
+      if (dup) return { error: { status: 409, message: 'You have already sent a proposal.' } };
       const proposalId = crypto.randomBytes(12).toString('hex');
       const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
       const proposal = new CpProposal({
@@ -4771,13 +4771,13 @@ app.post('/api/cp/proposals/:id/accept', writeLimiter, requireAuth, async (req, 
       if (exp && exp.getTime() < now.getTime()) {
         p.status = 'expired';
         await p.save({ session });
-        return { error: { status: 409, message: 'Proposal expire ho gaya (24h).' } };
+        return { error: { status: 409, message: 'The proposal has expired (24h).' } };
       }
       const a = await User.findOne({ uid: p.fromUid }).session(session);
       const b = await User.findOne({ uid: me }).session(session);
       if (!a || !b) throw httpError(404, 'user not found');
-      if (String(a.cpBondId || '') || String(a.cpUid || '')) return { error: { status: 409, message: 'Yeh user ab pehle se CP mein hai.' } };
-      if (String(b.cpBondId || '') || String(b.cpUid || '')) return { error: { status: 409, message: 'Aapka CP pehle se bana hua hai.' } };
+      if (String(a.cpBondId || '') || String(a.cpUid || '')) return { error: { status: 409, message: 'This user is already in a CP.' } };
+      if (String(b.cpBondId || '') || String(b.cpUid || '')) return { error: { status: 409, message: 'You already have a CP.' } };
       const bondId = crypto.randomBytes(12).toString('hex');
       const bond = new CpBond({
         bondId, userA: a.uid, userB: b.uid,
@@ -4858,7 +4858,7 @@ app.post('/api/cp/break', writeLimiter, requireAuth, async (req, res) => {
       const partnerUid = String(mine.cpPartnerId || mine.cpUid || b.partnerUid || '').trim();
       const bondId = String(mine.cpBondId || '').trim();
       const partner = partnerUid ? await User.findOne({ uid: partnerUid }).session(session) : null;
-      if (!partner && !bondId) return { error: { status: 400, message: 'Koi CP bond nahi mila' } };
+      if (!partner && !bondId) return { error: { status: 400, message: 'No CP bond found' } };
       const now = new Date();
       const cooldown = new Date(now.getTime() + 24 * 60 * 60 * 1000);
       const clearFields = { cpBondId: '', cpPartnerId: '', cpUid: '', cpName: '', cpLevel: 0, cpExp: 0, cpSince: null, cpCooldownUntil: cooldown };
