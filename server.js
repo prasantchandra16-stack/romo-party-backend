@@ -6702,7 +6702,17 @@ app.post('/api/admin/withdrawals/:id/decide', requireAdmin, async (req, res) => 
       fields.refundedAt = out.now.toISOString();
       fields.refundDiamonds = out.refund.diamonds;
     }
-    res.json({ ok: true, id, fields, refund: out.refund, withdrawal: { ...simplePublic(out.doc), id } });
+    res.json({
+      ok: true,
+      id,
+      uid: out.doc.uid || '',
+      fields,
+      refund: out.refund,
+      // Admin panel mirrors these into the user's Firestore read-cache so the
+      // refunded Diamonds show up live in the app Wallet.
+      userFields: out.refund ? { diamonds: out.refund.balanceAfter } : undefined,
+      withdrawal: { ...simplePublic(out.doc), id },
+    });
   } catch (err) {
     respondError(res, err);
   }
