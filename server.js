@@ -1129,6 +1129,229 @@ app.get('/api/me/transactions', requireAuth, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// WITHDRAWALS — host-earnings Diamonds → INR payout requests (self service)
+//
+// A request atomically HOLDS (deducts) Diamonds and writes a ledger row.
+// Admin payout (web panel) marks it paid, or rejects it — a rejected app
+// request refunds the held Diamonds in the same transaction.
+// ---------------------------------------------------------------------------
+const WITHDRAW_DIAMONDS_PER_RUPEE = 100; // 100 Diamonds = ₹1
+const WITHDRAW_MIN_DIAMONDS = 10000; // ₹100
+const WITHDRAW_MAX_DIAMONDS = 200000; // ₹2,000 per request
+function withdrawRules() {
+  return {
+    currency: 'INR',
+    symbol: '₹',
+    diamondsPerRupee: WITHDRAW_DIAMONDS_PER_RUPEE,
+    minDiamonds: WITHDRAW_MIN_DIAMONDS,
+    maxDiamonds: WITHDRAW_MAX_DIAMONDS,
+    minInr: WITHDRAW_MIN_DIAMONDS / WITHDRAW_DIAMONDS_PER_RUPEE,
+    maxInr: WITHDRAW_MAX_DIAMONDS / WITHDRAW_DIAMONDS_PER_RUPEE,
+    methods: ['upi', 'bank'],
+  };
+}
+function diamondsToInr(d) {
+  return Math.round((Number(d) / WITHDRAW_DIAMONDS_PER_RUPEE) * 100) / 100;
+}
+function withdrawalPublic(w) {
+  return {
+    id: w.withdrawalId,
+    status: w.status || 'pending',
+    diamonds: Number(w.diamonds) || 0,
+    amountInr: Number(w.amountInr ?? w.amount ?? 0) || 0,
+    method: w.method || '',
+    methodType: w.methodType || '',
+    accountMasked: w.accountMasked || '',
+    createdAt: w.createdAt || null,
+    handledAt: w.handledAt || null,
+    refunded: w.refunded === true,
+  };
+}
+function validateWithdrawAccount(method, account) {
+  const m = String(method || '').trim().toLowerCase();
+  const a = account && typeof account === 'object' && !Array.isArray(account) ? account : {};
+  if (m === 'upi') {
+    const upiId = String(a.upiId || '').trim();
+    if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(upiId)) throw httpError(400, 'valid UPI ID required');
+    return {
+      methodType: 'upi',
+      method: 'UPI',
+      account: { upiId },
+      accountMasked: upiId.replace(/^(.).*(@.*)$/, '$1***$2'),
+    };
+  }
+  if (m === 'bank') {
+    const holderName = String(a.holderName || '').trim().replace(/\s+/g, ' ');
+    const accountNumber = String(a.accountNumber || '').replace(/\s+/g, '');
+    const ifsc = String(a.ifsc || '').trim().toUpperCase();
+    if (holderName.length < 2 || holderName.length > 60) throw httpError(400, 'account holder name required');
+    if (!/^\d{9,18}$/.test(accountNumber)) throw httpError(400, 'valid account number required');
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) throw httpError(400, 'valid IFSC required');
+    return {
+      methodType: 'bank',
+      method: 'Bank transfer',
+      account: { holderName, accountNumber, ifsc },
+      accountMasked: `••••${accountNumber.slice(-4)} · ${ifsc}`,
+    };
+  }
+  throw httpError(400, 'method must be upi or bank');
+}
+function newWithdrawalId() {
+  return `WD${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+app.get('/api/me/withdrawals', requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = req.user.uid;
+    const [user, rows] = await Promise.all([
+      User.findOne({ uid }).lean(),
+      Withdrawal.find({ uid }).sort({ createdAt: -1 }).limit(50).lean(),
+    ]);
+    if (!user) return res.status(404).json({ ok: false, error: 'user not found' });
+    let pendingDiamonds = 0;
+    let paidDiamonds = 0;
+    for (const w of rows) {
+      const d = Number(w.diamonds) || 0;
+      if ((w.status || 'pending') === 'pending') pendingDiamonds += d;
+      else if (w.status === 'paid') paidDiamonds += d;
+    }
+    const withdrawableDiamonds = Number(user.diamonds) || 0;
+    res.json({
+      ok: true,
+      rules: withdrawRules(),
+      summary: {
+        withdrawableDiamonds,
+        withdrawableInr: diamondsToInr(withdrawableDiamonds),
+        pendingDiamonds,
+        pendingInr: diamondsToInr(pendingDiamonds),
+        paidDiamonds,
+        paidOutInr: diamondsToInr(paidDiamonds),
+      },
+      withdrawals: rows.map(withdrawalPublic),
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+app.post('/api/me/withdrawals', writeLimiter, requireAuth, async (req, res) => {
+  try {
+    if (!requireDb(res)) return;
+    const uid = req.user.uid;
+    const b = req.body || {};
+    const diamonds = Number(b.diamonds);
+    if (!Number.isSafeInteger(diamonds) || diamonds <= 0) {
+      return res.status(400).json({ ok: false, error: 'diamonds must be a positive integer' });
+    }
+    if (diamonds < WITHDRAW_MIN_DIAMONDS) {
+      return res.status(400).json({ ok: false, error: `minimum withdrawal is ${WITHDRAW_MIN_DIAMONDS} diamonds` });
+    }
+    if (diamonds > WITHDRAW_MAX_DIAMONDS) {
+      return res.status(400).json({ ok: false, error: `maximum per request is ${WITHDRAW_MAX_DIAMONDS} diamonds` });
+    }
+    const idem = String(b.idempotencyKey || '').trim();
+    if (!idem) return res.status(400).json({ ok: false, error: 'idempotencyKey is required' });
+    const idemKey = `${idem}:withdraw`;
+    const payout = validateWithdrawAccount(b.method, b.account);
+    const amountInr = diamondsToInr(diamonds);
+
+    const prev = await Transaction.findOne({ idempotencyKey: idemKey }).lean();
+    if (prev) {
+      const [cur, wd] = await Promise.all([
+        User.findOne({ uid }).lean(),
+        Withdrawal.findOne({ idempotencyKey: idemKey }).lean(),
+      ]);
+      return res.json({
+        ok: true,
+        duplicate: true,
+        withdrawal: wd ? withdrawalPublic(wd) : null,
+        wallet: topupWalletSnapshot(cur),
+        rules: withdrawRules(),
+      });
+    }
+
+    let out;
+    try {
+      out = await runTx(async (session) => {
+        const u = await User.findOne({ uid }).session(session);
+        if (!u) throw httpError(404, 'user not found');
+        const balance = Number(u.diamonds) || 0;
+        if (balance < diamonds) throw httpError(400, 'insufficient diamonds');
+        const now = new Date();
+        const withdrawalId = newWithdrawalId();
+        u.diamonds = balance - diamonds;
+        await u.save({ session });
+        const [wd] = await Withdrawal.create(
+          [
+            {
+              withdrawalId,
+              uid,
+              status: 'pending',
+              diamonds,
+              amount: amountInr,
+              amountInr,
+              currency: 'INR',
+              method: payout.method,
+              methodType: payout.methodType,
+              account: payout.account,
+              accountMasked: payout.accountMasked,
+              name: u.name || '',
+              phone: u.phone || '',
+              holdApplied: true,
+              refunded: false,
+              idempotencyKey: idemKey,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          { session, ordered: true }
+        );
+        const [tx] = await Transaction.create(
+          [
+            {
+              uid,
+              type: 'withdraw_request',
+              currency: 'diamonds',
+              amount: -diamonds,
+              balanceAfter: u.diamonds,
+              idempotencyKey: idemKey,
+              meta: { withdrawalId, diamonds, amountInr, method: payout.methodType },
+            },
+          ],
+          { session, ordered: true }
+        );
+        return { withdrawal: wd, transaction: tx, wallet: topupWalletSnapshot(u) };
+      });
+    } catch (e) {
+      if (e && e.code === 11000) {
+        const [previous, cur, wd] = await Promise.all([
+          Transaction.findOne({ idempotencyKey: idemKey }).lean(),
+          User.findOne({ uid }).lean(),
+          Withdrawal.findOne({ idempotencyKey: idemKey }).lean(),
+        ]);
+        return res.json({
+          ok: true,
+          duplicate: true,
+          withdrawal: wd ? withdrawalPublic(wd) : null,
+          transaction: previous,
+          wallet: topupWalletSnapshot(cur),
+          rules: withdrawRules(),
+        });
+      }
+      throw e;
+    }
+    res.json({
+      ok: true,
+      withdrawal: withdrawalPublic(out.withdrawal),
+      transaction: out.transaction,
+      wallet: out.wallet,
+      rules: withdrawRules(),
+    });
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // WALLET
 // ---------------------------------------------------------------------------
 app.get('/api/wallet/:uid', requireAuth, async (req, res) => {
@@ -6435,9 +6658,38 @@ app.post('/api/admin/withdrawals/:id/decide', requireAdmin, async (req, res) => 
       if (cur !== 'pending') throw httpError(409, `withdrawal already ${cur}`);
       const now = new Date();
       const handledBy = (req.user && req.user.uid) || 'admin_key';
+      let refund = null;
+      // App withdrawal requests hold Diamonds at request time; reject must
+      // return them atomically with the status change. Legacy/imported rows
+      // (no holdApplied flag) keep the old behaviour — no wallet mutation.
+      if (target === 'rejected' && doc.holdApplied === true && doc.refunded !== true) {
+        const amount = Number(doc.diamonds) || 0;
+        if (amount > 0) {
+          const u = await User.findOne({ uid: doc.uid }).session(session);
+          if (!u) throw httpError(404, 'user not found for refund');
+          u.diamonds = (Number(u.diamonds) || 0) + amount;
+          await u.save({ session });
+          await Transaction.create(
+            [
+              {
+                uid: doc.uid,
+                type: 'withdraw_refund',
+                currency: 'diamonds',
+                amount,
+                balanceAfter: u.diamonds,
+                idempotencyKey: `wdrefund:${doc.withdrawalId}`,
+                meta: { withdrawalId: doc.withdrawalId },
+              },
+            ],
+            { session, ordered: true }
+          );
+          doc.set({ refunded: true, refundedAt: now, refundDiamonds: amount });
+          refund = { diamonds: amount, balanceAfter: u.diamonds };
+        }
+      }
       doc.set({ status: target, handledAt: now, handledBy, updatedAt: now });
       await doc.save({ session });
-      return { doc, now, handledBy };
+      return { doc, now, handledBy, refund };
     });
     const fields = {
       status: target,
@@ -6445,7 +6697,12 @@ app.post('/api/admin/withdrawals/:id/decide', requireAdmin, async (req, res) => 
       handledBy: out.handledBy,
       updatedAt: out.now.toISOString(),
     };
-    res.json({ ok: true, id, fields, withdrawal: { ...simplePublic(out.doc), id } });
+    if (out.refund) {
+      fields.refunded = true;
+      fields.refundedAt = out.now.toISOString();
+      fields.refundDiamonds = out.refund.diamonds;
+    }
+    res.json({ ok: true, id, fields, refund: out.refund, withdrawal: { ...simplePublic(out.doc), id } });
   } catch (err) {
     respondError(res, err);
   }
@@ -6487,6 +6744,13 @@ app.delete('/api/admin/withdrawals/:id', requireAdmin, async (req, res) => {
     if (!requireDb(res)) return;
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ ok: false, error: 'invalid id' });
+    const row = await Withdrawal.findOne({ withdrawalId: id }).lean();
+    if (row && row.holdApplied === true && (row.status || 'pending') === 'pending') {
+      return res.status(409).json({
+        ok: false,
+        error: 'reject this request first to refund the held Diamonds, then delete',
+      });
+    }
     const d = await Withdrawal.deleteOne({ withdrawalId: id });
     res.json({ ok: true, id, deleted: (d && d.deletedCount) || 0 });
   } catch (err) {
